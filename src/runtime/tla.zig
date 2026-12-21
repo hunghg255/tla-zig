@@ -1,0 +1,1302 @@
+//! tla-zig native engine.
+//!
+//! An explicit-state model checker that runs your real Zig code. It uses
+//! comptime reflection over a model file to find:
+//!
+//!   * state      every `pub var` in the file
+//!   * actions    every `pub fn` that returns `void` or `!void`
+//!   * rules      every `pub fn` with no parameters that returns `bool`
+//!
+//! and then explores every order of every action call, with every value
+//! the parameters can take, breadth first. A broken rule comes with the
+//! shortest list of calls that breaks it. A panic (integer overflow,
+//! `unreachable`, an index out of bounds, `@panic`, `.?` on null) is a bug
+//! and comes with a trace too.
+//!
+//! The search is the same one TLC runs on the TLA+ translation that the
+//! `tla-zig` CLI writes, and the two report the same number of distinct
+//! states on every model that passes.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Writer = std.Io.Writer;
+
+pub const version = "0.1.0";
+
+// ---------------------------------------------------------------------------
+// Options and results
+// ---------------------------------------------------------------------------
+
+pub const Options = struct {
+    /// Stop with `incomplete` once this many distinct states are found.
+    max_states: usize = 1_000_000,
+    /// State variables declared `= undefined`: the search starts once from
+    /// each value of their type.
+    any_vars: []const []const u8 = &.{},
+    /// Name of the model, used in the report header.
+    model_name: []const u8 = "model",
+    /// Print the summary lines (states generated, depth, ...).
+    stats: bool = true,
+    /// Print one machine-readable line at the end, for the CLI.
+    machine: bool = false,
+};
+
+pub const Verdict = enum { pass, invariant, panic, property, incomplete };
+
+pub const Outcome = struct {
+    verdict: Verdict,
+    /// Name of the broken invariant or property, if any.
+    name: []const u8 = "",
+    distinct: usize = 0,
+    generated: usize = 0,
+    /// Number of states in the counterexample (0 when it passes).
+    trace_len: usize = 0,
+    depth: usize = 0,
+};
+
+// ---------------------------------------------------------------------------
+// Value domains: the values tla-zig tries for a type
+// ---------------------------------------------------------------------------
+
+/// Integers of 3 bits or fewer are tried in full. Wider ones are tried at
+/// 0..3 (unsigned) or -3..3 (signed). Use a narrow type such as `u2`, or an
+/// enum, to say exactly which values matter.
+pub fn intRange(comptime T: type) struct { lo: i64, hi: i64 } {
+    const info = @typeInfo(T).int;
+    if (info.bits <= 3) return .{ .lo = std.math.minInt(T), .hi = std.math.maxInt(T) };
+    return if (info.signedness == .signed) .{ .lo = -3, .hi = 3 } else .{ .lo = 0, .hi = 3 };
+}
+
+pub fn domain(comptime T: type) []const T {
+    return comptime domainOf(T);
+}
+
+fn domainOf(comptime T: type) []const T {
+    comptime {
+        @setEvalBranchQuota(100_000);
+        switch (@typeInfo(T)) {
+            .bool => return &[_]bool{ false, true },
+            .int => {
+                const r = intRange(T);
+                var arr: [r.hi - r.lo + 1]T = undefined;
+                for (&arr, 0..) |*v, i| v.* = @intCast(r.lo + @as(i64, @intCast(i)));
+                const final = arr;
+                return &final;
+            },
+            .@"enum" => |e| {
+                var arr: [e.field_names.len]T = undefined;
+                for (e.field_names, 0..) |n, i| arr[i] = @field(T, n);
+                const final = arr;
+                return &final;
+            },
+            .optional => |o| {
+                const d = domain(o.child);
+                var arr: [d.len + 1]T = undefined;
+                arr[0] = null;
+                for (d, 1..) |v, i| arr[i] = v;
+                const final = arr;
+                return &final;
+            },
+            .array => |a| {
+                const d = domain(a.child);
+                var total: usize = 1;
+                for (0..a.len) |_| total *= d.len;
+                var arr: [total]T = undefined;
+                for (0..total) |i| {
+                    var rest = i;
+                    for (0..a.len) |k| {
+                        arr[i][k] = d[rest % d.len];
+                        rest /= d.len;
+                    }
+                }
+                const final = arr;
+                return &final;
+            },
+            else => @compileError("tla-zig: no finite set of values for type " ++ @typeName(T) ++
+                "; use bool, an integer type, an enum, an optional or an array of these"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// State encoding: every scalar becomes one i64 slot
+// ---------------------------------------------------------------------------
+
+const null_slot: i64 = std.math.minInt(i64);
+
+fn slotCount(comptime T: type) usize {
+    return switch (@typeInfo(T)) {
+        .bool, .int, .@"enum" => 1,
+        .optional => |o| switch (@typeInfo(o.child)) {
+            .bool, .int, .@"enum" => 1,
+            else => @compileError("tla-zig: optionals of " ++ @typeName(o.child) ++ " are not supported in state"),
+        },
+        .array => |a| a.len * slotCount(a.child),
+        else => @compileError("tla-zig: state of type " ++ @typeName(T) ++
+            " is not supported; use bool, an integer type, an enum, an optional or an array of these"),
+    };
+}
+
+fn encodeScalar(comptime T: type, v: T) i64 {
+    return switch (@typeInfo(T)) {
+        .bool => @intFromBool(v),
+        .int => |i| if (i.bits == 64 and i.signedness == .unsigned) @bitCast(v) else @intCast(v),
+        .@"enum" => @intCast(@backingInt(v)),
+        else => unreachable,
+    };
+}
+
+fn decodeScalar(comptime T: type, s: i64) T {
+    return switch (@typeInfo(T)) {
+        .bool => s != 0,
+        .int => |i| if (i.bits == 64 and i.signedness == .unsigned) @bitCast(s) else @intCast(s),
+        .@"enum" => @fromBackingInt(@intCast(s)),
+        else => unreachable,
+    };
+}
+
+fn encode(comptime T: type, v: T, out: []i64) void {
+    switch (@typeInfo(T)) {
+        .optional => |o| out[0] = if (v) |x| encodeScalar(o.child, x) else null_slot,
+        .array => |a| {
+            const k = slotCount(a.child);
+            inline for (0..a.len) |i| encode(a.child, v[i], out[i * k .. (i + 1) * k]);
+        },
+        else => out[0] = encodeScalar(T, v),
+    }
+}
+
+fn decode(comptime T: type, in: []const i64) T {
+    switch (@typeInfo(T)) {
+        .optional => |o| return if (in[0] == null_slot) null else decodeScalar(o.child, in[0]),
+        .array => |a| {
+            const k = slotCount(a.child);
+            var r: T = undefined;
+            inline for (0..a.len) |i| r[i] = decode(a.child, in[i * k .. (i + 1) * k]);
+            return r;
+        },
+        else => return decodeScalar(T, in[0]),
+    }
+}
+
+pub fn formatValue(comptime T: type, v: T, w: *Writer) Writer.Error!void {
+    switch (@typeInfo(T)) {
+        .bool => try w.print("{}", .{v}),
+        .int => try w.print("{d}", .{v}),
+        .@"enum" => try w.print(".{s}", .{@tagName(v)}),
+        .optional => |o| if (v) |x| try formatValue(o.child, x, w) else try w.writeAll("null"),
+        .array => |a| {
+            try w.writeAll(".{ ");
+            inline for (0..a.len) |i| {
+                if (i > 0) try w.writeAll(", ");
+                try formatValue(a.child, v[i], w);
+            }
+            try w.writeAll(" }");
+        },
+        else => try w.writeAll("?"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reading a model with comptime reflection
+// ---------------------------------------------------------------------------
+
+fn configList(comptime M: type, comptime key: []const u8) []const []const u8 {
+    comptime {
+        if (!@hasDecl(M, "tla_config")) return &.{};
+        const cfg = M.tla_config;
+        if (!@hasField(@TypeOf(cfg), key)) return &.{};
+        const list = @field(cfg, key);
+        var out: []const []const u8 = &.{};
+        for (@typeInfo(@TypeOf(list)).@"struct".field_names) |f| out = out ++ .{@as([]const u8, @field(list, f))};
+        return out;
+    }
+}
+
+const LeadsTo = struct { p: []const u8, q: []const u8 };
+
+fn configLeadsTo(comptime M: type) []const LeadsTo {
+    comptime {
+        if (!@hasDecl(M, "tla_config")) return &.{};
+        const cfg = M.tla_config;
+        if (!@hasField(@TypeOf(cfg), "leads_to")) return &.{};
+        const list = cfg.leads_to;
+        var out: []const LeadsTo = &.{};
+        for (@typeInfo(@TypeOf(list)).@"struct".field_names) |f| {
+            const pair = @field(list, f);
+            out = out ++ .{LeadsTo{ .p = pair[0], .q = pair[1] }};
+        }
+        return out;
+    }
+}
+
+fn contains(comptime list: []const []const u8, comptime name: []const u8) bool {
+    for (list) |x| if (std.mem.eql(u8, x, name)) return true;
+    return false;
+}
+
+pub const PropertyKind = enum { eventually, always_eventually, eventually_always, leads_to };
+
+const Property = struct { kind: PropertyKind, p: []const u8, q: []const u8 = "" };
+
+pub fn Reflect(comptime M: type) type {
+    return struct {
+        pub const constraints = configList(M, "constraints");
+        pub const fair = configList(M, "fair");
+        pub const strong_fair = configList(M, "strong_fair");
+        const ignored = configList(M, "ignore");
+
+        pub const properties: []const Property = blk: {
+            var out: []const Property = &.{};
+            for (configList(M, "eventually")) |p| out = out ++ .{Property{ .kind = .eventually, .p = p }};
+            for (configList(M, "always_eventually")) |p| out = out ++ .{Property{ .kind = .always_eventually, .p = p }};
+            for (configList(M, "eventually_always")) |p| out = out ++ .{Property{ .kind = .eventually_always, .p = p }};
+            for (configLeadsTo(M)) |l| out = out ++ .{Property{ .kind = .leads_to, .p = l.p, .q = l.q }};
+            break :blk out;
+        };
+
+        fn usedByConfig(comptime name: []const u8) bool {
+            if (contains(constraints, name) or contains(ignored, name)) return true;
+            for (properties) |p| if (std.mem.eql(u8, p.p, name) or std.mem.eql(u8, p.q, name)) return true;
+            return false;
+        }
+
+        pub const vars: []const [:0]const u8 = blk: {
+            var out: []const [:0]const u8 = &.{};
+            for (@typeInfo(M).@"struct".decl_names) |d| {
+                const T = @TypeOf(@field(M, d));
+                if (T == type) continue;
+                if (@typeInfo(@TypeOf(&@field(M, d))).pointer.attrs.@"const") continue;
+                out = out ++ .{d};
+            }
+            break :blk out;
+        };
+
+        fn isFn(comptime d: []const u8) bool {
+            return @typeInfo(@TypeOf(@field(M, d))) == .@"fn";
+        }
+
+        fn returnsVoid(comptime F: type) bool {
+            const R = @typeInfo(F).@"fn".return_type orelse return false;
+            if (R == void) return true;
+            return switch (@typeInfo(R)) {
+                .error_union => |e| e.payload == void,
+                else => false,
+            };
+        }
+
+        pub const actions: []const [:0]const u8 = blk: {
+            var out: []const [:0]const u8 = &.{};
+            for (@typeInfo(M).@"struct".decl_names) |d| {
+                if (!isFn(d)) continue;
+                if (std.mem.eql(u8, d, "init") or std.mem.eql(u8, d, "main")) continue;
+                if (contains(ignored, d)) continue;
+                const F = @TypeOf(@field(M, d));
+                if (@typeInfo(F).@"fn".is_generic) continue;
+                if (!returnsVoid(F)) continue;
+                for (@typeInfo(F).@"fn".param_types) |P| _ = domain(P.?);
+                out = out ++ .{d};
+            }
+            break :blk out;
+        };
+
+        pub const invariants: []const [:0]const u8 = blk: {
+            var out: []const [:0]const u8 = &.{};
+            for (@typeInfo(M).@"struct".decl_names) |d| {
+                if (!isFn(d) or usedByConfig(d)) continue;
+                const info = @typeInfo(@TypeOf(@field(M, d))).@"fn";
+                if (info.is_generic or info.param_types.len != 0) continue;
+                if (info.return_type != bool) continue;
+                out = out ++ .{d};
+            }
+            break :blk out;
+        };
+
+        pub const slots: usize = blk: {
+            var n: usize = 0;
+            for (vars) |v| n += slotCount(@TypeOf(@field(M, v)));
+            break :blk n;
+        };
+
+        pub const offsets: [vars.len]usize = blk: {
+            var out: [vars.len]usize = undefined;
+            var n: usize = 0;
+            for (vars, 0..) |v, i| {
+                out[i] = n;
+                n += slotCount(@TypeOf(@field(M, v)));
+            }
+            break :blk out;
+        };
+
+        pub fn comboCount(comptime F: type) usize {
+            var n: usize = 1;
+            inline for (@typeInfo(F).@"fn".param_types) |P| n *= domain(P.?).len;
+            return n;
+        }
+
+        /// Every action, with every list of arguments, gets one instance id.
+        pub const instance_starts: [actions.len + 1]usize = blk: {
+            var out: [actions.len + 1]usize = undefined;
+            var n: usize = 0;
+            for (actions, 0..) |a, i| {
+                out[i] = n;
+                n += comboCount(@TypeOf(@field(M, a)));
+            }
+            out[actions.len] = n;
+            break :blk out;
+        };
+        pub const instance_count = instance_starts[actions.len];
+
+        pub fn argsFor(comptime F: type, combo: usize) std.meta.ArgsTuple(F) {
+            var args: std.meta.ArgsTuple(F) = undefined;
+            var rest = combo;
+            inline for (@typeInfo(F).@"fn".param_types, 0..) |P, i| {
+                const d = domain(P.?);
+                args[i] = d[rest % d.len];
+                rest /= d.len;
+            }
+            return args;
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Panic reporting
+// ---------------------------------------------------------------------------
+
+var panic_report: ?*const fn ([]const u8) void = null;
+var in_panic = false;
+
+/// Install in the root file of a program that calls `check`:
+///
+///     pub const panic = tla.panic;
+///
+/// A panic while the checker runs your code is then reported as a bug in
+/// the model, with the steps that lead to it.
+pub const panic = std.debug.FullPanic(onPanic);
+
+pub fn onPanic(msg: []const u8, first_trace_addr: ?usize) noreturn {
+    if (!in_panic) {
+        in_panic = true;
+        if (panic_report) |report| {
+            report(msg);
+            std.debug.print("\nZig stack trace of the panic:\n", .{});
+            std.debug.dumpCurrentStackTrace(.{ .first_address = first_trace_addr orelse @returnAddress() });
+            std.process.exit(1);
+        }
+    }
+    std.debug.defaultPanic(msg, first_trace_addr);
+}
+
+fn plural(w: *Writer, n: usize, noun: []const u8) Writer.Error!void {
+    if (n == 1) return w.print("1 {s}", .{noun});
+    if (std.mem.endsWith(u8, noun, "y")) return w.print("{d} {s}ies", .{ n, noun[0 .. noun.len - 1] });
+    return w.print("{d} {s}s", .{ n, noun });
+}
+
+// ---------------------------------------------------------------------------
+// The checker
+// ---------------------------------------------------------------------------
+
+const no_parent = std.math.maxInt(u32);
+
+pub fn Checker(comptime M: type) type {
+    const R = Reflect(M);
+    const N = R.slots;
+    const State = [N]i64;
+
+    return struct {
+        const Self = @This();
+
+        gpa: Allocator,
+        out: *Writer,
+        opts: Options,
+
+        states: std.ArrayList(State) = .empty,
+        parent: std.ArrayList(u32) = .empty,
+        via: std.ArrayList(u32) = .empty,
+        depth: std.ArrayList(u32) = .empty,
+        cut: std.ArrayList(bool) = .empty,
+        seen: std.AutoHashMapUnmanaged(State, u32) = .empty,
+        edges: std.ArrayList(Edge) = .empty,
+        generated: usize = 0,
+        cut_count: usize = 0,
+        max_depth: u32 = 0,
+
+        // What the checker is doing, for the panic report.
+        cur_state: u32 = no_parent,
+        cur_inst: u32 = no_parent,
+        cur_phase: enum { initial, action, rule } = .initial,
+        cur_rule: []const u8 = "",
+        initial_snapshot: State = undefined,
+
+        const Edge = struct { from: u32, to: u32, inst: u32 };
+
+        var active: ?*Self = null;
+
+        pub fn init(gpa: Allocator, out: *Writer, opts: Options) Self {
+            return .{ .gpa = gpa, .out = out, .opts = opts };
+        }
+
+        pub fn deinit(self: *Self) void {
+            self.states.deinit(self.gpa);
+            self.parent.deinit(self.gpa);
+            self.via.deinit(self.gpa);
+            self.depth.deinit(self.gpa);
+            self.cut.deinit(self.gpa);
+            self.seen.deinit(self.gpa);
+            self.edges.deinit(self.gpa);
+        }
+
+        // -- state <-> globals ------------------------------------------------
+
+        fn load(s: *const State) void {
+            inline for (R.vars, 0..) |v, i| {
+                const T = @TypeOf(@field(M, v));
+                @field(M, v) = decode(T, s[R.offsets[i] .. R.offsets[i] + slotCount(T)]);
+            }
+        }
+
+        fn save() State {
+            var s: State = undefined;
+            inline for (R.vars, 0..) |v, i| {
+                const T = @TypeOf(@field(M, v));
+                encode(T, @field(M, v), s[R.offsets[i] .. R.offsets[i] + slotCount(T)]);
+            }
+            return s;
+        }
+
+        // -- calling the model -------------------------------------------------
+
+        fn actionOf(inst: u32) usize {
+            var a: usize = 0;
+            while (R.instance_starts[a + 1] <= inst) a += 1;
+            return a;
+        }
+
+        /// Runs one action instance on the loaded state. Returns the error
+        /// it returned, if any.
+        fn callInstance(inst: u32) ?anyerror {
+            const a = actionOf(inst);
+            inline for (R.actions, 0..) |name, ai| {
+                if (ai == a) {
+                    const f = @field(M, name);
+                    const F = @TypeOf(f);
+                    const args = R.argsFor(F, inst - R.instance_starts[ai]);
+                    const Ret = @typeInfo(F).@"fn".return_type.?;
+                    if (@typeInfo(Ret) == .error_union) {
+                        @call(.auto, f, args) catch |err| return err;
+                    } else {
+                        @call(.auto, f, args);
+                    }
+                    return null;
+                }
+            }
+            unreachable;
+        }
+
+        fn writeLabel(w: *Writer, inst: u32) Writer.Error!void {
+            const a = actionOf(inst);
+            inline for (R.actions, 0..) |name, ai| {
+                if (ai == a) {
+                    const F = @TypeOf(@field(M, name));
+                    const args = R.argsFor(F, inst - R.instance_starts[ai]);
+                    try w.print("{s}(", .{name});
+                    inline for (@typeInfo(F).@"fn".param_types, 0..) |P, i| {
+                        if (i > 0) try w.writeAll(", ");
+                        try formatValue(P.?, args[i], w);
+                    }
+                    try w.writeAll(")");
+                }
+            }
+        }
+
+        fn callRule(comptime name: []const u8) bool {
+            return @field(M, name)();
+        }
+
+        fn ruleByName(name: []const u8) bool {
+            inline for (@typeInfo(M).@"struct".decl_names) |d| {
+                const T = @TypeOf(@field(M, d));
+                if (@typeInfo(T) == .@"fn") {
+                    const info = @typeInfo(T).@"fn";
+                    if (!info.is_generic and info.param_types.len == 0 and info.return_type == bool) {
+                        if (std.mem.eql(u8, d, name)) return @field(M, d)();
+                    }
+                }
+            }
+            unreachable;
+        }
+
+        /// Checks every invariant on the loaded state; returns the first broken one.
+        fn brokenInvariant(self: *Self) ?[]const u8 {
+            self.cur_phase = .rule;
+            defer self.cur_phase = .action;
+            inline for (R.invariants) |name| {
+                self.cur_rule = name;
+                if (!callRule(name)) return name;
+            }
+            return null;
+        }
+
+        fn inModel(self: *Self) bool {
+            self.cur_phase = .rule;
+            defer self.cur_phase = .action;
+            inline for (R.constraints) |name| {
+                self.cur_rule = name;
+                if (!ruleByName(name)) return false;
+            }
+            return true;
+        }
+
+        // -- reporting ---------------------------------------------------------
+
+        fn writeState(self: *Self, s: *const State) Writer.Error!void {
+            const w = self.out;
+            inline for (R.vars, 0..) |v, i| {
+                const T = @TypeOf(@field(M, v));
+                try w.print("  {s} = ", .{v});
+                try formatValue(T, decode(T, s[R.offsets[i] .. R.offsets[i] + slotCount(T)]), w);
+                try w.writeAll("\n");
+            }
+        }
+
+        fn pathTo(self: *Self, id: u32) ![]u32 {
+            var path: std.ArrayList(u32) = .empty;
+            var cur = id;
+            while (cur != no_parent) : (cur = self.parent.items[cur]) try path.append(self.gpa, cur);
+            std.mem.reverse(u32, path.items);
+            return path.toOwnedSlice(self.gpa);
+        }
+
+        fn writeStep(self: *Self, number: usize, id: u32) !void {
+            const w = self.out;
+            if (self.via.items[id] == no_parent) {
+                try w.print("State {d}: <Initial predicate>\n", .{number});
+            } else {
+                try w.print("State {d}: <", .{number});
+                try writeLabel(w, self.via.items[id]);
+                try w.writeAll(">\n");
+            }
+            try self.writeState(&self.states.items[id]);
+        }
+
+        fn writeTrace(self: *Self, id: u32) !usize {
+            const path = try self.pathTo(id);
+            defer self.gpa.free(path);
+            try self.out.writeAll("Error: The behavior up to this point is:\n");
+            for (path, 1..) |sid, n| try self.writeStep(n, sid);
+            return path.len;
+        }
+
+        fn writeStats(self: *Self, left: usize) !void {
+            if (!self.opts.stats) return;
+            try self.out.print("{d} states generated, {d} distinct states found, {d} states left on queue.\n", .{
+                self.generated, self.distinct(), left,
+            });
+            try self.out.print("The depth of the complete state graph search is {d}.\n", .{self.max_depth + 1});
+        }
+
+        fn distinct(self: *Self) usize {
+            return self.states.items.len - self.cut_count;
+        }
+
+        fn finish(self: *Self, outcome: Outcome) !Outcome {
+            var o = outcome;
+            o.distinct = self.distinct();
+            o.generated = self.generated;
+            o.depth = self.max_depth + 1;
+            if (self.opts.machine) {
+                try self.out.print("@@tla-zig verdict={s} name={s} distinct={d} generated={d} trace={d} depth={d}\n", .{
+                    @tagName(o.verdict), if (o.name.len == 0) "-" else o.name, o.distinct, o.generated, o.trace_len, o.depth,
+                });
+            }
+            try self.out.flush();
+            load(&self.initial_snapshot);
+            active = null;
+            panic_report = null;
+            return o;
+        }
+
+        fn reportPanic(msg: []const u8) void {
+            const self = active.?;
+            const w = self.out;
+            var trace: usize = 0;
+            w.writeAll("\n") catch {};
+            switch (self.cur_phase) {
+                .initial => {
+                    w.print("Error: computing the initial states panicked: {s}\n", .{msg}) catch {};
+                },
+                .rule => {
+                    w.print("Error: {s}() panicked: {s}\n", .{ self.cur_rule, msg }) catch {};
+                    if (self.cur_state != no_parent) trace = self.writeTrace(self.cur_state) catch 0;
+                },
+                .action => {
+                    w.print("Error: ", .{}) catch {};
+                    writeLabel(w, self.cur_inst) catch {};
+                    w.print(" panicked: {s}\n", .{msg}) catch {};
+                    trace = self.writeTrace(self.cur_state) catch 0;
+                    w.print("State {d}: <", .{trace + 1}) catch {};
+                    writeLabel(w, self.cur_inst) catch {};
+                    w.print("> panics: {s}\n", .{msg}) catch {};
+                },
+            }
+            const left = if (self.cur_phase == .action and self.cur_state != no_parent) self.states.items.len - self.cur_state - 1 else 0;
+            self.writeStats(left) catch {};
+            if (self.opts.machine) {
+                w.print("@@tla-zig verdict=panic name=- distinct={d} generated={d} trace={d} depth={d}\n", .{
+                    self.distinct(), self.generated, trace, self.max_depth + 1,
+                }) catch {};
+            }
+            w.flush() catch {};
+        }
+
+        // -- the search --------------------------------------------------------
+
+        const Added = struct { id: u32, is_new: bool };
+
+        fn add(self: *Self, s: State, parent_id: u32, inst: u32) !Added {
+            const gop = try self.seen.getOrPut(self.gpa, s);
+            if (gop.found_existing) return .{ .id = gop.value_ptr.*, .is_new = false };
+            const id: u32 = @intCast(self.states.items.len);
+            gop.value_ptr.* = id;
+            try self.states.append(self.gpa, s);
+            try self.parent.append(self.gpa, parent_id);
+            try self.via.append(self.gpa, inst);
+            const d: u32 = if (parent_id == no_parent) 0 else self.depth.items[parent_id] + 1;
+            try self.depth.append(self.gpa, d);
+            try self.cut.append(self.gpa, false);
+            if (d > self.max_depth) self.max_depth = d;
+            return .{ .id = id, .is_new = true };
+        }
+
+        /// Checks a new state: invariants first, then the constraints.
+        /// Returns the broken invariant, if any.
+        fn checkNew(self: *Self, id: u32) ?[]const u8 {
+            self.cur_state = id;
+            if (self.brokenInvariant()) |name| return name;
+            if (!self.inModel()) {
+                self.cut.items[id] = true;
+                self.cut_count += 1;
+            }
+            return null;
+        }
+
+        fn header(self: *Self, initial: usize) !void {
+            const w = self.out;
+            try w.print("Checking {s}: ", .{self.opts.model_name});
+            try plural(w, R.vars.len, "state variable");
+            try w.writeAll(", ");
+            try plural(w, R.actions.len, "action");
+            try w.print(" ({d} with arguments), ", .{R.instance_count});
+            try plural(w, R.invariants.len, "rule");
+            if (R.properties.len > 0) {
+                try w.writeAll(", ");
+                try plural(w, R.properties.len, "temporal property");
+            }
+            try w.writeAll(", ");
+            try plural(w, initial, "initial state");
+            try w.writeAll(".\n");
+        }
+
+        fn isAny(self: *Self, comptime name: []const u8) bool {
+            for (self.opts.any_vars) |v| if (std.mem.eql(u8, v, name)) return true;
+            return false;
+        }
+
+        fn anyCount(self: *Self) usize {
+            var n: usize = 1;
+            inline for (R.vars) |v| {
+                if (self.isAny(v)) n *= domain(@TypeOf(@field(M, v))).len;
+            }
+            return n;
+        }
+
+        fn setAny(self: *Self, combo: usize) void {
+            var rest = combo;
+            inline for (R.vars) |v| {
+                if (self.isAny(v)) {
+                    const d = domain(@TypeOf(@field(M, v)));
+                    @field(M, v) = d[rest % d.len];
+                    rest /= d.len;
+                }
+            }
+        }
+
+        fn initialStates(self: *Self) !void {
+            // Variables declared `= undefined` hold garbage until set.
+            self.setAny(0);
+            const base = save();
+            self.cur_phase = .initial;
+            for (0..self.anyCount()) |combo| {
+                load(&base);
+                self.setAny(combo);
+                if (@hasDecl(M, "init")) {
+                    const F = @TypeOf(M.init);
+                    const start = save();
+                    for (0..R.comboCount(F)) |c| {
+                        load(&start);
+                        const args = R.argsFor(F, c);
+                        const Ret = @typeInfo(F).@"fn".return_type.?;
+                        if (@typeInfo(Ret) == .error_union) {
+                            @call(.auto, M.init, args) catch continue;
+                        } else {
+                            @call(.auto, M.init, args);
+                        }
+                        self.generated += 1;
+                        _ = try self.add(save(), no_parent, no_parent);
+                    }
+                } else {
+                    self.generated += 1;
+                    _ = try self.add(save(), no_parent, no_parent);
+                }
+            }
+            self.cur_phase = .action;
+        }
+
+        pub fn run(self: *Self) !Outcome {
+            active = self;
+            panic_report = reportPanic;
+            self.setAny(0);
+            self.initial_snapshot = save();
+
+            try self.initialStates();
+            const initial = self.states.items.len;
+            try self.header(initial);
+            try self.out.flush();
+
+            for (0..initial) |i| {
+                const id: u32 = @intCast(i);
+                load(&self.states.items[id]);
+                if (self.checkNew(id)) |name| {
+                    try self.out.print("Error: Invariant {s} is violated by the initial state:\n", .{name});
+                    const n = try self.writeTrace(id);
+                    try self.writeStats(0);
+                    return self.finish(.{ .verdict = .invariant, .name = name, .trace_len = n });
+                }
+            }
+
+            const want_graph = R.properties.len > 0;
+            var head: usize = 0;
+            while (head < self.states.items.len) : (head += 1) {
+                const sid: u32 = @intCast(head);
+                if (self.cut.items[sid]) continue;
+                if (self.distinct() >= self.opts.max_states) {
+                    try self.out.print("Stopped: reached --max-states ({d}) before the search finished.\n", .{self.opts.max_states});
+                    try self.out.writeAll("The model may have an unbounded state. Cap it with a guard or a constraint.\n");
+                    try self.writeStats(self.states.items.len - head);
+                    return self.finish(.{ .verdict = .incomplete });
+                }
+                const cur = self.states.items[sid];
+                for (0..R.instance_count) |i| {
+                    const inst: u32 = @intCast(i);
+                    load(&cur);
+                    self.cur_state = sid;
+                    self.cur_inst = inst;
+                    _ = callInstance(inst);
+                    const next = save();
+                    if (std.mem.eql(i64, &next, &cur)) continue;
+                    self.generated += 1;
+                    const added = try self.add(next, sid, inst);
+                    if (added.is_new) {
+                        if (self.checkNew(added.id)) |name| {
+                            try self.out.print("Error: Invariant {s} is violated.\n", .{name});
+                            const n = try self.writeTrace(added.id);
+                            try self.writeStats(self.states.items.len - head - 2);
+                            return self.finish(.{ .verdict = .invariant, .name = name, .trace_len = n });
+                        }
+                    }
+                    if (want_graph and !self.cut.items[added.id]) {
+                        try self.edges.append(self.gpa, .{ .from = sid, .to = added.id, .inst = inst });
+                    }
+                }
+            }
+
+            if (want_graph) {
+                if (try self.checkProperties()) |o| return o;
+            }
+
+            try self.out.writeAll("Model checking completed. No error has been found.\n");
+            try self.writeStats(0);
+            return self.finish(.{ .verdict = .pass });
+        }
+
+        // -- liveness ------------------------------------------------------------
+
+        const Graph = struct {
+            off: []u32,
+            to: []u32,
+            inst: []u32,
+        };
+
+        fn buildGraph(self: *Self) !Graph {
+            const n = self.states.items.len;
+            const off = try self.gpa.alloc(u32, n + 1);
+            @memset(off, 0);
+            for (self.edges.items) |e| off[e.from + 1] += 1;
+            for (1..n + 1) |i| off[i] += off[i - 1];
+            const to = try self.gpa.alloc(u32, self.edges.items.len);
+            const inst = try self.gpa.alloc(u32, self.edges.items.len);
+            const fill = try self.gpa.alloc(u32, n);
+            defer self.gpa.free(fill);
+            @memcpy(fill, off[0..n]);
+            for (self.edges.items) |e| {
+                to[fill[e.from]] = e.to;
+                inst[fill[e.from]] = e.inst;
+                fill[e.from] += 1;
+            }
+            return .{ .off = off, .to = to, .inst = inst };
+        }
+
+        fn freeGraph(self: *Self, g: Graph) void {
+            self.gpa.free(g.off);
+            self.gpa.free(g.to);
+            self.gpa.free(g.inst);
+        }
+
+        fn evalAll(self: *Self, name: []const u8) ![]bool {
+            const vals = try self.gpa.alloc(bool, self.states.items.len);
+            self.cur_phase = .rule;
+            self.cur_rule = name;
+            for (self.states.items, 0..) |*s, i| {
+                self.cur_state = @intCast(i);
+                load(s);
+                vals[i] = ruleByName(name);
+            }
+            self.cur_phase = .action;
+            return vals;
+        }
+
+        const FairKind = enum(u8) { none, weak, strong };
+
+        fn fairness(self: *Self) ![]FairKind {
+            const kinds = try self.gpa.alloc(FairKind, R.instance_count);
+            @memset(kinds, .none);
+            inline for (R.actions, 0..) |name, ai| {
+                const k: FairKind = if (contains(R.strong_fair, name)) .strong else if (contains(R.fair, name)) .weak else .none;
+                for (R.instance_starts[ai]..R.instance_starts[ai + 1]) |i| kinds[i] = k;
+            }
+            return kinds;
+        }
+
+        /// Strongly connected components of the subgraph on `allowed`
+        /// (iterative Tarjan). Returns the component id of each node,
+        /// `no_parent` outside `allowed`.
+        fn components(self: *Self, g: Graph, allowed: []const bool) !struct { comp: []u32, count: u32 } {
+            const n = allowed.len;
+            const index = try self.gpa.alloc(u32, n);
+            defer self.gpa.free(index);
+            const low = try self.gpa.alloc(u32, n);
+            defer self.gpa.free(low);
+            const on_stack = try self.gpa.alloc(bool, n);
+            defer self.gpa.free(on_stack);
+            const comp = try self.gpa.alloc(u32, n);
+            @memset(index, no_parent);
+            @memset(on_stack, false);
+            @memset(comp, no_parent);
+            var stack: std.ArrayList(u32) = .empty;
+            defer stack.deinit(self.gpa);
+            const Frame = struct { v: u32, e: u32 };
+            var call: std.ArrayList(Frame) = .empty;
+            defer call.deinit(self.gpa);
+            var next_index: u32 = 0;
+            var count: u32 = 0;
+
+            for (0..n) |root_usize| {
+                const root: u32 = @intCast(root_usize);
+                if (!allowed[root] or index[root] != no_parent) continue;
+                try call.append(self.gpa, .{ .v = root, .e = g.off[root] });
+                index[root] = next_index;
+                low[root] = next_index;
+                next_index += 1;
+                try stack.append(self.gpa, root);
+                on_stack[root] = true;
+                while (call.items.len > 0) {
+                    const top = &call.items[call.items.len - 1];
+                    const v = top.v;
+                    if (top.e < g.off[v + 1]) {
+                        const w = g.to[top.e];
+                        top.e += 1;
+                        if (!allowed[w]) continue;
+                        if (index[w] == no_parent) {
+                            index[w] = next_index;
+                            low[w] = next_index;
+                            next_index += 1;
+                            try stack.append(self.gpa, w);
+                            on_stack[w] = true;
+                            try call.append(self.gpa, .{ .v = w, .e = g.off[w] });
+                        } else if (on_stack[w]) {
+                            low[v] = @min(low[v], index[w]);
+                        }
+                    } else {
+                        _ = call.pop();
+                        if (call.items.len > 0) {
+                            const p = call.items[call.items.len - 1].v;
+                            low[p] = @min(low[p], low[v]);
+                        }
+                        if (low[v] == index[v]) {
+                            while (true) {
+                                const w = stack.pop().?;
+                                on_stack[w] = false;
+                                comp[w] = count;
+                                if (w == v) break;
+                            }
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            return .{ .comp = comp, .count = count };
+        }
+
+        /// Finds a set of states, all in `allowed`, that one fair behavior
+        /// can loop through forever. With `need`, the loop must visit a
+        /// state where `need` holds. Emerson-Lei for strong fairness.
+        fn fairLoop(self: *Self, g: Graph, allowed: []const bool, kinds: []const FairKind, need: ?[]const bool) !?[]bool {
+            const sc = try self.components(g, allowed);
+            defer self.gpa.free(sc.comp);
+            const n = allowed.len;
+            const enabled = try self.gpa.alloc(u32, R.instance_count);
+            defer self.gpa.free(enabled);
+            const taken = try self.gpa.alloc(bool, R.instance_count);
+            defer self.gpa.free(taken);
+
+            // Nodes grouped by component.
+            var members: std.ArrayList(std.ArrayList(u32)) = .empty;
+            defer {
+                for (members.items) |*m| m.deinit(self.gpa);
+                members.deinit(self.gpa);
+            }
+            try members.resize(self.gpa, sc.count);
+            for (members.items) |*m| m.* = .empty;
+            for (0..n) |v| {
+                if (sc.comp[v] != no_parent) try members.items[sc.comp[v]].append(self.gpa, @intCast(v));
+            }
+
+            var c: u32 = sc.count;
+            while (c > 0) {
+                c -= 1;
+                const nodes = members.items[c].items;
+                if (need) |nd| {
+                    var any = false;
+                    for (nodes) |v| any = any or nd[v];
+                    if (!any) continue;
+                }
+                @memset(enabled, 0);
+                @memset(taken, false);
+                for (nodes) |v| {
+                    for (g.off[v]..g.off[v + 1]) |e| {
+                        enabled[g.inst[e]] += 1;
+                        if (sc.comp[g.to[e]] == c) taken[g.inst[e]] = true;
+                    }
+                }
+                var weak_ok = true;
+                var strong_ok = true;
+                for (0..R.instance_count) |a| {
+                    if (taken[a]) continue;
+                    switch (kinds[a]) {
+                        .none => {},
+                        .weak => if (enabled[a] == nodes.len) {
+                            weak_ok = false;
+                        },
+                        .strong => if (enabled[a] > 0) {
+                            strong_ok = false;
+                        },
+                    }
+                }
+                if (!weak_ok) continue;
+                const mask = try self.gpa.alloc(bool, n);
+                @memset(mask, false);
+                for (nodes) |v| mask[v] = true;
+                if (strong_ok) return mask;
+                // Drop the states that enable a strongly fair action this
+                // component never takes, and look again in what is left.
+                for (nodes) |v| {
+                    for (g.off[v]..g.off[v + 1]) |e| {
+                        const a = g.inst[e];
+                        if (kinds[a] == .strong and !taken[a]) mask[v] = false;
+                    }
+                }
+                const sub = try self.fairLoop(g, mask, kinds, need);
+                self.gpa.free(mask);
+                if (sub) |m| return m;
+            }
+            return null;
+        }
+
+        /// Shortest path inside `region` from any state in `from` to any
+        /// state in `to`. Returns the path of state ids.
+        fn regionPath(self: *Self, g: Graph, region: []const bool, from: []const bool, to: []const bool) !?[]u32 {
+            const n = region.len;
+            const prev = try self.gpa.alloc(u32, n);
+            defer self.gpa.free(prev);
+            const seen = try self.gpa.alloc(bool, n);
+            defer self.gpa.free(seen);
+            @memset(seen, false);
+            var queue: std.ArrayList(u32) = .empty;
+            defer queue.deinit(self.gpa);
+            for (0..n) |v| {
+                if (from[v] and region[v]) {
+                    seen[v] = true;
+                    prev[v] = no_parent;
+                    try queue.append(self.gpa, @intCast(v));
+                }
+            }
+            var head: usize = 0;
+            while (head < queue.items.len) : (head += 1) {
+                const v = queue.items[head];
+                if (to[v]) {
+                    var path: std.ArrayList(u32) = .empty;
+                    var cur = v;
+                    while (cur != no_parent) : (cur = prev[cur]) try path.append(self.gpa, cur);
+                    std.mem.reverse(u32, path.items);
+                    return try path.toOwnedSlice(self.gpa);
+                }
+                for (g.off[v]..g.off[v + 1]) |e| {
+                    const w = g.to[e];
+                    if (region[w] and !seen[w]) {
+                        seen[w] = true;
+                        prev[w] = v;
+                        try queue.append(self.gpa, w);
+                    }
+                }
+            }
+            return null;
+        }
+
+        fn appendPath(self: *Self, g: Graph, region: []const bool, from_id: u32, to_id: u32, seq: *std.ArrayList(u32)) !void {
+            const n = region.len;
+            const from = try self.gpa.alloc(bool, n);
+            defer self.gpa.free(from);
+            const to = try self.gpa.alloc(bool, n);
+            defer self.gpa.free(to);
+            @memset(from, false);
+            @memset(to, false);
+            from[from_id] = true;
+            to[to_id] = true;
+            const p = (try self.regionPath(g, region, from, to)).?;
+            defer self.gpa.free(p);
+            try seq.appendSlice(self.gpa, p[1..]);
+        }
+
+        fn edgeInst(g: Graph, from: u32, to: u32) u32 {
+            for (g.off[from]..g.off[from + 1]) |e| if (g.to[e] == to) return g.inst[e];
+            unreachable;
+        }
+
+        fn checkProperties(self: *Self) !?Outcome {
+            const g = try self.buildGraph();
+            defer self.freeGraph(g);
+            const kinds = try self.fairness();
+            defer self.gpa.free(kinds);
+            const n = self.states.items.len;
+
+            inline for (R.properties) |prop| {
+                const p = try self.evalAll(prop.p);
+                defer self.gpa.free(p);
+                const q = if (prop.kind == .leads_to) try self.evalAll(prop.q) else try self.gpa.alloc(bool, 0);
+                defer self.gpa.free(q);
+
+                const region = try self.gpa.alloc(bool, n);
+                defer self.gpa.free(region);
+                const triggers = try self.gpa.alloc(bool, n);
+                defer self.gpa.free(triggers);
+                var need: ?[]const bool = null;
+                var not_p: []bool = &.{};
+                defer if (not_p.len > 0) self.gpa.free(not_p);
+
+                for (0..n) |v| {
+                    const live = !self.cut.items[v];
+                    switch (prop.kind) {
+                        .eventually => {
+                            region[v] = live and !p[v];
+                            triggers[v] = self.parent.items[v] == no_parent;
+                        },
+                        .always_eventually => {
+                            region[v] = live and !p[v];
+                            triggers[v] = true;
+                        },
+                        .eventually_always => {
+                            region[v] = live;
+                            triggers[v] = true;
+                        },
+                        .leads_to => {
+                            region[v] = live and !q[v];
+                            triggers[v] = p[v] and !q[v];
+                        },
+                    }
+                }
+                if (prop.kind == .eventually_always) {
+                    not_p = try self.gpa.alloc(bool, n);
+                    for (0..n) |v| not_p[v] = !p[v];
+                    need = not_p;
+                }
+                // Keep only what a counterexample can reach from a trigger.
+                const reach = try self.reachable(g, region, triggers);
+                defer self.gpa.free(reach);
+
+                if (try self.fairLoop(g, reach, kinds, need)) |loop| {
+                    defer self.gpa.free(loop);
+                    const label = switch (prop.kind) {
+                        .eventually => "eventually",
+                        .always_eventually => "always_eventually",
+                        .eventually_always => "eventually_always",
+                        .leads_to => "leads_to",
+                    };
+                    const name = if (prop.kind == .leads_to) prop.p ++ " ~> " ++ prop.q else prop.p;
+                    try self.out.print("Error: Temporal property {s} ({s}) was violated.\n", .{ name, label });
+                    const len = try self.writeLoop(g, reach, triggers, loop, kinds);
+                    try self.writeStats(0);
+                    return try self.finish(.{ .verdict = .property, .name = name, .trace_len = len });
+                }
+            }
+            return null;
+        }
+
+        fn reachable(self: *Self, g: Graph, region: []const bool, from: []const bool) ![]bool {
+            const n = region.len;
+            const out = try self.gpa.alloc(bool, n);
+            @memset(out, false);
+            var queue: std.ArrayList(u32) = .empty;
+            defer queue.deinit(self.gpa);
+            for (0..n) |v| if (region[v] and from[v]) {
+                out[v] = true;
+                try queue.append(self.gpa, @intCast(v));
+            };
+            var head: usize = 0;
+            while (head < queue.items.len) : (head += 1) {
+                const v = queue.items[head];
+                for (g.off[v]..g.off[v + 1]) |e| {
+                    const w = g.to[e];
+                    if (region[w] and !out[w]) {
+                        out[w] = true;
+                        try queue.append(self.gpa, w);
+                    }
+                }
+            }
+            return out;
+        }
+
+        fn writeLoop(self: *Self, g: Graph, region: []const bool, triggers: []const bool, loop: []const bool, kinds: []const FairKind) !usize {
+            // Prefix: shortest path to a trigger, then inside the region to the loop.
+            const inner = (try self.regionPath(g, region, triggers, loop)).?;
+            defer self.gpa.free(inner);
+            const head_path = try self.pathTo(inner[0]);
+            defer self.gpa.free(head_path);
+
+            var seq: std.ArrayList(u32) = .empty;
+            defer seq.deinit(self.gpa);
+            try seq.appendSlice(self.gpa, head_path);
+            try seq.appendSlice(self.gpa, inner[1..]);
+            const entry = seq.items[seq.items.len - 1];
+            const entry_pos = seq.items.len;
+
+            // The loop: visit every state of the component and take each
+            // fair action the component can take, then return to the entry.
+            var cur = entry;
+            const n = loop.len;
+            var targets: std.ArrayList([2]u32) = .empty;
+            defer targets.deinit(self.gpa);
+            for (0..n) |v| if (loop[v] and v != entry) try targets.append(self.gpa, .{ @intCast(v), no_parent });
+            for (0..R.instance_count) |a| {
+                if (kinds[a] == .none) continue;
+                found: for (0..n) |v| {
+                    if (!loop[v]) continue;
+                    for (g.off[v]..g.off[v + 1]) |e| {
+                        if (g.inst[e] == a and loop[g.to[e]]) {
+                            try targets.append(self.gpa, .{ @intCast(v), g.to[e] });
+                            break :found;
+                        }
+                    }
+                }
+            }
+            var moved = false;
+            for (targets.items) |t| {
+                if (cur != t[0]) {
+                    try self.appendPath(g, loop, cur, t[0], &seq);
+                    cur = t[0];
+                    moved = true;
+                }
+                if (t[1] != no_parent) {
+                    try seq.append(self.gpa, t[1]);
+                    cur = t[1];
+                    moved = true;
+                }
+            }
+            if (cur != entry) {
+                try self.appendPath(g, loop, cur, entry, &seq);
+                moved = true;
+            }
+
+            const w = self.out;
+            try w.writeAll("Error: The following behavior constitutes a counter-example:\n");
+            const states = seq.items;
+            const last = if (moved) states.len - 1 else states.len;
+            for (states[0..last], 0..) |sid, i| {
+                if (i == 0) {
+                    try w.print("State 1: <Initial predicate>\n", .{});
+                } else {
+                    try w.print("State {d}: <", .{i + 1});
+                    try writeLabel(w, edgeInst(g, states[i - 1], sid));
+                    try w.writeAll(">\n");
+                }
+                try self.writeState(&self.states.items[sid]);
+            }
+            if (moved) {
+                try w.print("Back to state {d}: <", .{entry_pos});
+                try writeLabel(w, edgeInst(g, states[states.len - 2], entry));
+                try w.writeAll(">\n");
+            } else {
+                try w.print("State {d}: Stuttering\n", .{last + 1});
+            }
+            return last;
+        }
+    };
+}
+
+/// Checks a model and prints the report to `out`.
+///
+///     const outcome = try tla.check(@import("bank.zig"), gpa, out, .{});
+///
+/// The model's `pub var`s are restored to their starting values afterwards.
+pub fn check(comptime M: type, gpa: Allocator, out: *Writer, opts: Options) !Outcome {
+    var c = Checker(M).init(gpa, out, opts);
+    defer c.deinit();
+    return c.run();
+}
+
+/// Checks a model in a `test` block and fails the test on any violation.
+/// The report goes to stderr.
+pub fn expectPass(comptime M: type, opts: Options) !void {
+    var buf: [4096]u8 = undefined;
+    var w = std.Io.File.stderr().writer(std.Options.debug_io, &buf);
+    const o = try check(M, std.testing.allocator, &w.interface, opts);
+    if (o.verdict != .pass) return error.ModelCheckFailed;
+}
+
+/// Entry point for the driver that the `tla-zig` CLI generates.
+pub fn main(comptime M: type, init: std.process.Init, any_vars: []const []const u8) !u8 {
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    var opts: Options = .{ .any_vars = any_vars };
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--max-states") and i + 1 < args.len) {
+            i += 1;
+            opts.max_states = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, a, "--name") and i + 1 < args.len) {
+            i += 1;
+            opts.model_name = args[i];
+        } else if (std.mem.eql(u8, a, "--machine")) {
+            opts.machine = true;
+        }
+    }
+    var buf: [64 * 1024]u8 = undefined;
+    var w = std.Io.File.stdout().writer(init.io, &buf);
+    const o = try check(M, init.gpa, &w.interface, opts);
+    return switch (o.verdict) {
+        .pass => 0,
+        .incomplete => 2,
+        else => 1,
+    };
+}

@@ -1,0 +1,14 @@
+.{
+    .name = .tla_zig,
+    .version = "0.1.0",
+    .fingerprint = 0xf3ce6cfd9f554da7,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "LICENSE",
+        "README.md",
+    },
+}
