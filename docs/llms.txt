@@ -1,0 +1,65 @@
+# tla-zig
+
+> Formal verification for Zig. tla-zig checks every order of calls to the
+> `pub fn`s of a model file, with every value their parameters can take, and
+> reports the shortest list of calls that breaks a rule or makes the code
+> panic. Native engine: runs the real Zig code. TLC engine: checks a TLA+
+> translation with the official TLA+ model checker.
+
+## Run it
+
+    tla-zig model.zig                  # native engine
+    tla-zig --release model.zig        # faster on big state spaces
+    tla-zig --engine both model.zig    # also TLC; needs Java + TLA2TOOLS_JAR
+    tla-zig --explain model.zig        # what tla-zig found in the file
+    tla-zig --emit-tla out/ model.zig  # write out/model.tla and out/model.cfg
+
+Exit status: 0 pass, 1 rule broken or panic, 2 search did not finish,
+3 the model could not be checked.
+
+## Write a model
+
+Put the model in its own file (e.g. `cache_model.zig`) next to the code; it
+may `@import` the real code.
+
+- `pub var x: T = v;` is state. `= undefined` starts from every value of T.
+- `pub fn f(args) void` / `!void` is an action. tla-zig calls it with every
+  value of its arguments from every reachable state. A call that changes no
+  state is not a step, so an early `return` is a guard.
+- `pub fn rule() bool` is checked in every state.
+- `pub fn init(args) void` builds the initial states.
+- A panic is a bug: overflow, out-of-bounds, unreachable,
+  std.debug.assert, @panic, `.?` on null, division by zero.
+- `return error.X` keeps the state your code left (real Zig semantics), so
+  a missing `errdefer` shows up.
+- Non-pub functions are helpers.
+
+Values tried: bool both; u0..u3 / i1..i3 every value; wider ints 0..3 or
+-3..3; enums every field; ?T adds null; [N]T every combination. Choose
+narrow types (`u2`, an enum) so the values that matter are tried.
+
+Concurrency: give each worker a program counter (an enum, or an array of
+them) and make one action run one step of one worker: `pub fn step(w: u1)`.
+
+Future properties and fairness go in one declaration:
+
+    pub const tla_config = .{
+        .constraints = .{"small"},
+        .fair = .{"finish"}, .strong_fair = .{"send"},
+        .eventually = .{"done"}, .always_eventually = .{"green"},
+        .eventually_always = .{"settled"},
+        .leads_to = .{.{ "running", "done" }},
+        .ignore = .{"notAnAction"},
+    };
+
+## Read a result
+
+- `Error: Invariant R is violated.` then `State 1..n`: the shortest calls.
+- `Error: f(2) panicked: integer overflow` then the trace, the failing call,
+  and `Where it panicked:` with the line in the model.
+- `Temporal property P ... was violated` then a lasso ending in
+  `Back to state k` (a loop) or `Stuttering` (nothing happens again).
+- `Both engines agree` (with --engine both). A disagreement is a tla-zig bug.
+
+Show the user each violation with its steps before changing any code. A pass
+holds only for the values tried; say so.

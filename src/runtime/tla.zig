@@ -459,6 +459,8 @@ pub fn Checker(comptime M: type) type {
         via: std.ArrayList(u32) = .empty,
         depth: std.ArrayList(u32) = .empty,
         cut: std.ArrayList(bool) = .empty,
+        /// The error the action that made each state returned, if any.
+        errs: std.ArrayList(?[]const u8) = .empty,
         seen: std.AutoHashMapUnmanaged(State, u32) = .empty,
         edges: std.ArrayList(Edge) = .empty,
         generated: usize = 0,
@@ -486,6 +488,7 @@ pub fn Checker(comptime M: type) type {
             self.via.deinit(self.gpa);
             self.depth.deinit(self.gpa);
             self.cut.deinit(self.gpa);
+            self.errs.deinit(self.gpa);
             self.seen.deinit(self.gpa);
             self.edges.deinit(self.gpa);
         }
@@ -618,6 +621,7 @@ pub fn Checker(comptime M: type) type {
             } else {
                 try w.print("State {d}: <", .{number});
                 try writeLabel(w, self.via.items[id]);
+                if (self.errs.items[id]) |e| try w.print(" returned error.{s}", .{e});
                 try w.writeAll(">\n");
             }
             try self.writeState(&self.states.items[id]);
@@ -708,6 +712,7 @@ pub fn Checker(comptime M: type) type {
             const d: u32 = if (parent_id == no_parent) 0 else self.depth.items[parent_id] + 1;
             try self.depth.append(self.gpa, d);
             try self.cut.append(self.gpa, false);
+            try self.errs.append(self.gpa, null);
             if (d > self.max_depth) self.max_depth = d;
             return .{ .id = id, .is_new = true };
         }
@@ -836,12 +841,13 @@ pub fn Checker(comptime M: type) type {
                     load(&cur);
                     self.cur_state = sid;
                     self.cur_inst = inst;
-                    _ = callInstance(inst);
+                    const err = callInstance(inst);
                     const next = save();
                     if (std.mem.eql(i64, &next, &cur)) continue;
                     self.generated += 1;
                     const added = try self.add(next, sid, inst);
                     if (added.is_new) {
+                        if (err) |e| self.errs.items[added.id] = @errorName(e);
                         if (self.checkNew(added.id)) |name| {
                             try self.out.print("Error: Invariant {s} is violated.\n", .{name});
                             const n = try self.writeTrace(added.id);

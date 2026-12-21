@@ -172,3 +172,8 @@ test "undefined state starts from every value" {
     const o = try checkQuiet(Undef, .{ .any_vars = &.{ "a", "b" } });
     try std.testing.expectEqual(@as(usize, 8), o.distinct);
 }
+
+test "expectPass" {
+    try tla.expectPass(Job, .{ .stats = false });
+    try std.testing.expectError(error.ModelCheckFailed, tla.expectPass(Lost, .{ .stats = false }));
+}

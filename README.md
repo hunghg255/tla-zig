@@ -1,0 +1,243 @@
+# tla-zig
+
+**Find the bugs your Zig tests miss.**
+
+tla-zig is formal verification for Zig. A test checks one situation you thought of. tla-zig checks all of them: every input, every order of calls, every interleaving of the steps of two workers. When a rule you wrote can break, or your code can panic, it shows you the shortest list of calls that does it.
+
+It is the Zig counterpart of [TLA-ts](https://github.com/aidenybai/tla-ts) and [tla-py](https://github.com/theexperiencecompany/tla-py), built on [TLA+](https://lamport.azurewebsites.net/tla/tla.html) and its model checker TLC.
+
+```text
+$ tla-zig examples/tickets.zig
+Checking tickets.zig: 3 state variables, 1 action (2 with arguments), 1 rule, 1 initial state.
+
+Error: buyer(1) panicked: integer overflow
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+  tickets = 1
+  sold = 0
+  step = .{ .check, .check }
+State 2: <buyer(0)>
+  ...
+State 6: <buyer(1)>
+  tickets = 0
+  sold = 1
+  step = .{ .done, .take }
+State 7: <buyer(1)> panics: integer overflow
+
+Where it panicked:
+examples/tickets.zig:23:21: 0x120c60f in buyer (tickets.zig)
+            tickets -= 1;
+                    ^
+```
+
+Both buyers saw one ticket left, so it was sold twice, and in Zig that is a crash: `tickets -= 1` overflows a `u8`.
+
+## Install
+
+You need [Zig 0.17](https://ziglang.org/download/). Java 11+ is only needed for the TLC engine.
+
+```shell
+git clone https://github.com/hunghg255/tla-zig
+cd tla-zig
+zig build -Doptimize=ReleaseSafe
+./zig-out/bin/tla-zig examples/bank.zig
+```
+
+Or give your coding agent this:
+
+> Read docs/llms.txt in the tla-zig repository, then use tla-zig to formally verify the Zig code in this project. Show me each violation with the steps that cause it, and ask before you change any code.
+
+## How it works
+
+1. **Write a model.** A plain Zig file: `pub var`s are the state, `pub fn`s that return `void` or `!void` are the actions, and `pub fn ...() bool` are the rules.
+2. **Run tla-zig.** It tries every action with every value of its parameters, from every state it reaches, breadth first, and checks every rule in every state.
+3. **Get the steps.** The first broken rule or panic comes with the shortest sequence of calls that causes it.
+
+tla-zig has two engines, and they report the same thing:
+
+| Engine | What it runs | Needs |
+| --- | --- | --- |
+| `native` (default) | Your real Zig code. tla-zig builds a checker around your file with comptime reflection: Zig's own safety checks (overflow, bounds, `unreachable`, `.?` on null) are found exactly as they happen in Debug builds. | Zig |
+| `tlc` | TLC, the official TLA+ checker, on a TLA+ translation of your file. Zig's safety checks become `Assert`s. | Java, `tla2tools.jar` |
+| `both` | Both, and compares: the same verdict, the same number of distinct states, the same length of the shortest counterexample. A disagreement is reported as a tla-zig bug, never as an answer. | both |
+
+## Example
+
+```zig
+// bank.zig
+pub var balance: u8 = 3;
+
+pub fn withdraw(amount: u2) void {
+    if (amount == 0) return;
+    if (balance < 1) return; // bug: should be `balance < amount`
+    balance -= amount;
+}
+
+pub fn deposit(amount: u2) void {
+    if (balance + amount > 3) return;
+    balance += amount;
+}
+
+pub fn never_overdrawn() bool {
+    return balance <= 3;
+}
+```
+
+```text
+$ tla-zig --engine both examples/bank.zig
+Error: withdraw(3) panicked: integer overflow
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+  balance = 3
+State 2: <withdraw(1)>
+  balance = 2
+State 3: <withdraw(3)> panics: integer overflow
+...
+TLC on the TLA+ translation:
+Error: The first argument of Assert evaluated to FALSE; the second argument was:
+"integer overflow (bank.zig:7)"
+6 states generated, 4 distinct states found, 2 states left on queue.
+
+Both engines agree: the code panics, after 2 states.
+```
+
+More in [`examples/`](examples): a race for the last ticket, a lock released by the wrong worker, a transfer that loses money without `errdefer`, a job that never finishes, and a benchmark.
+
+## Writing models
+
+A model is an ordinary Zig file. tla-zig reads it with the same rules in both engines:
+
+| In your file | tla-zig sees |
+| --- | --- |
+| `pub var x: T = value;` | state. A state is one set of values for all of them. |
+| `pub var x: T = undefined;` | state that starts once from every value of `T`. |
+| `pub fn name(params) void` or `!void` | an action, called with every value its parameters can take. A call that changes nothing is not a step: an early `return` says *when* an action is allowed. |
+| `pub fn name() bool` | a rule, checked in every state. |
+| `pub fn init(params) void` | runs once per argument list to make the initial states. |
+| a panic | a bug: integer overflow, index out of bounds, `unreachable`, `std.debug.assert`, `@panic`, `.?` on null, division by zero. |
+| `return error.X` | the error goes back to the caller and **the state stays as your code left it**, as in real Zig. So a missing `errdefer` is found (see [`examples/transfer.zig`](examples/transfer.zig)). |
+| anything not `pub` | a helper. Helpers can read and change state. |
+
+Concurrency is modeled the way TLA+ does it: give each worker a program counter and make one action run one step of one worker (see [`examples/tickets.zig`](examples/tickets.zig)).
+
+### The values tla-zig tries
+
+| Type | Values tried |
+| --- | --- |
+| `bool` | `false`, `true` |
+| `u0`…`u3`, `i1`…`i3` | every value |
+| wider integers (`u8`, `i32`, `usize`, …) | `0..3` unsigned, `-3..3` signed |
+| `enum { ... }` | every field |
+| `?T` | `null` and every value of `T` |
+| `[N]T` | every array of values of `T` |
+
+Zig's arbitrary-width integers make the domain part of the type: `amount: u2` tries 0, 1, 2 and 3. Use an enum when the values that matter are not a range. A pass means nothing broke **for these values**.
+
+Keep the state finite: a counter that only grows never runs out of new states. Cap it with a guard or a constraint. Otherwise the search stops at `--max-states` (1,000,000 by default) and says it didn't finish.
+
+### Properties about the future
+
+Zig has no decorators, so a `tla_config` declaration names the functions:
+
+```zig
+pub const tla_config = .{
+    .constraints = .{"small"},          // stop searching where small() is false
+    .fair = .{"finish"},                // weak fairness: run it if it stays enabled
+    .strong_fair = .{"send"},           // strong fairness: run it if it is enabled again and again
+    .eventually = .{"finishes"},        // <>finishes
+    .always_eventually = .{"green"},    // []<>green
+    .eventually_always = .{"settled"},  // <>[]settled
+    .leads_to = .{.{ "running", "done" }}, // running ~> done
+    .ignore = .{"debugDump"},           // a pub fn that is not an action or rule
+};
+```
+
+A function named there is not also checked as a rule. Fairness applies to each argument list separately, as in TLA+ (`\A a \in D: WF_vars(A(a))`). Temporal violations come with a lasso: a path into a loop, ending in `Back to state k` or `Stuttering`.
+
+```text
+$ tla-zig examples/job.zig
+Error: Temporal property finishes (eventually) was violated.
+Error: The following behavior constitutes a counter-example:
+State 1: <Initial predicate>
+  status = .queued
+State 2: Stuttering
+```
+
+Nothing says `start` is ever called, so a job that sits in the queue forever is a legal run. Mark `start` fair too and it passes.
+
+## CLI
+
+```text
+tla-zig [options] <model.zig>
+
+  --engine <e>       native (default), tlc or both
+  --max-states <n>   stop after n distinct states (default 1000000)
+  --release          build the native checker with -OReleaseSafe (much faster
+                     on big models, shorter stack traces)
+  --emit-tla <dir>   write the TLA+ module and TLC config to <dir>
+  --explain          show what tla-zig found in the file and stop
+  --zig <path>       the zig compiler to use (default: zig, or $ZIG)
+  --tlc-jar <path>   tla2tools.jar (default: $TLA2TOOLS_JAR)
+  --java <path>      the java executable (default: java)
+```
+
+Exit status: 0 no error found, 1 a rule broke or the code panicked, 2 the search did not finish, 3 the model could not be checked (or the two engines disagree).
+
+The native checker is built with `zig build` in `~/.cache/tla-zig`, so a second run of an unchanged model starts at once.
+
+## Use it in `zig build test`
+
+The native engine is also a library. Add this repository as a dependency, import the `tla` module, and check a model in a test:
+
+```zig
+const std = @import("std");
+const tla = @import("tla");
+
+test "the bank never overdraws" {
+    try tla.expectPass(@import("bank_model.zig"), .{});
+}
+```
+
+`tla.check(Model, gpa, writer, options)` returns the outcome (verdict, broken rule, distinct states, trace length) and restores the model's variables afterwards. In a test, a panic in the model fails the test with Zig's usual stack trace; the CLI reports it with the steps that lead to it.
+
+## What the TLA+ translation supports
+
+The native engine runs any Zig that compiles. The translation (used by `--engine tlc|both` and `--emit-tla`) handles the subset models are usually written in, and names the line of anything else:
+
+- `bool`, integers of any width, enums, optionals and fixed arrays, in state, parameters and locals
+- `if`/`else` (with `|v|` on optionals), `switch` (statements and expressions, ranges, `else`), `for` over arrays and constant ranges, `while` (unrolled up to 64 times), `break`, `continue`, loop `else`
+- arithmetic with Zig's overflow checks, wrapping (`+%`) and saturating (`+|`) operators, `@as`, `@intCast`, `@truncate`, `@min`, `@max`, `@divTrunc`, `@divFloor`, `@mod`, `@rem`, `@intFromBool`, `@intFromEnum`, `@splat`, `orelse`, `.?`
+- calls to functions in the file (inlined, including ones that change state), `try`, `catch`, `return error.X`, `defer`, `errdefer`, `std.debug.assert`, `@panic`, `unreachable`, `std.math.maxInt`/`minInt`
+
+Not translated yet: structs and unions in state, slices and pointers, `catch |err|`, labeled blocks, recursion. `tla-zig --explain file.zig` tells you whether a file translates.
+
+## Benchmarks
+
+Five dining philosophers (`examples/philosophers.zig`), 227,050 distinct states, 864,331 states generated. Both engines report exactly these counts. Wall time including startup, one worker:
+
+| Engine | Time |
+| --- | ---: |
+| TLC 2.19 on the translation | 11.0 s |
+| tla-zig native, Debug | 3.3 s |
+| tla-zig native, `--release` | 0.37 s |
+
+## Development
+
+```shell
+zig build                 # build tla-zig
+zig build test            # unit tests of the native engine
+./tests/check-models.sh   # every model in tests/models and examples
+```
+
+With `TLA2TOOLS_JAR` set, `check-models.sh` runs every model on both engines and fails if they disagree.
+
+Layout:
+
+- `src/runtime/tla.zig`: the native engine (comptime reflection, BFS, fair-cycle search for liveness)
+- `src/model.zig`: reads a model file with `std.zig.Ast`
+- `src/translate.zig`: Zig to TLA+, by symbolic execution of each function body
+- `src/main.zig`: the CLI
+
+## License
+
+MIT
