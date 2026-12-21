@@ -1,0 +1,6 @@
+# Real code: a vendored third-party ring buffer and Zig standard library
+# types. Struct state is checked by the native engine only, for now.
+# model                 exit status   engine
+ring_buffer_check       0             native
+std_containers          0             native
+bit_set_count           1             native

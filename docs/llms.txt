@@ -35,8 +35,14 @@ may `@import` the real code.
 - Non-pub functions are helpers.
 
 Values tried: bool both; u0..u3 / i1..i3 every value; wider ints 0..3 or
--3..3; enums every field; ?T adds null; [N]T every combination. Choose
-narrow types (`u2`, an enum) so the values that matter are tried.
+-3..3; enums every field; ?T adds null; [N]T every combination; structs
+every combination of fields. Choose narrow types (`u2`, an enum) so the
+values that matter are tried.
+
+State may be a struct, including types from other files or std
+(`std.EnumSet`, `std.bit_set.IntegerBitSet`, a vendored ring buffer): import
+the real code and call it from actions. Struct state is checked by the
+native engine only; the TLA+ translation reports that it can't handle it.
 
 Concurrency: give each worker a program counter (an enum, or an array of
 them) and make one action run one step of one worker: `pub fn step(w: u1)`.

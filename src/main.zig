@@ -269,6 +269,7 @@ fn typeName(a: Allocator, m: *const model.Model, t: model.Type) ![]const u8 {
         .void => "void",
         .error_void => "!void",
         .unknown => "?",
+        .native_only => |n| n,
     };
 }
 

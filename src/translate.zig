@@ -563,15 +563,16 @@ pub const Translator = struct {
             if (s.boolean) |b| return self.intSym(@intFromBool(b), ty);
             return .{ .expr = try self.print("(IF {s} THEN 1 ELSE 0)", .{s.expr}), .ty = ty };
         }
-        if (std.mem.eql(u8, n, "@intFromEnum")) {
+        if (std.mem.eql(u8, n, "@intFromEnum") or std.mem.eql(u8, n, "@backingInt")) {
             const s = try self.expr(p, args[0], null, checks);
-            if (s.ty != .enum_type) return self.fail(node, "@intFromEnum needs an enum value tla-zig knows the type of", .{});
-            const fields = self.m.enums[s.ty.enum_type].fields;
+            if (s.ty != .enum_type) return self.fail(node, "{s} needs an enum value tla-zig knows the type of", .{n});
+            const en = self.m.enums[s.ty.enum_type];
+            const fields = en.fields;
             var e: std.ArrayList(u8) = .empty;
             try e.appendSlice(self.a, "(CASE ");
             for (fields, 0..) |f, i| {
                 if (i > 0) try e.appendSlice(self.a, " [] ");
-                try e.appendSlice(self.a, try self.print("{s} = {s} -> {d}", .{ s.expr, try self.quote(f), i }));
+                try e.appendSlice(self.a, try self.print("{s} = {s} -> {s}", .{ s.expr, try self.quote(f), try self.intLit(en.values[i]) }));
             }
             try e.appendSlice(self.a, ")");
             return .{ .expr = e.items, .ty = .comptime_int };
@@ -1672,5 +1673,9 @@ const TypeReader = struct {
 
 pub fn translate(a: Allocator, m: *const Model, file: []const u8, module_name: []const u8, diag: *Diagnostic) Error!Output {
     var tr: Translator = .{ .a = a, .m = m, .t = m.tree, .file = file, .diag = diag };
+    for (m.vars) |v| if (v.ty == .native_only)
+        return tr.fail(v.node, "the translation can't handle state of type `{s}` yet", .{v.ty.native_only});
+    for (m.actions) |i| for (m.fns[i].params) |p| if (p.ty == .native_only)
+        return tr.fail(m.fns[i].node, "the translation can't handle parameters of type `{s}` yet", .{p.ty.native_only});
     return tr.module(module_name);
 }

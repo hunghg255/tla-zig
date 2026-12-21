@@ -1,0 +1,7 @@
+# Ports of specs from github.com/tlaplus/Examples. TLC on the original
+# specs finds the same number of distinct states (DieHard 14, TwoPhase 288,
+# MissionariesAndCannibals 61) and traces of the same length (7 and 12).
+# model                 exit status (0 pass, 1 violation)
+diehard                 1
+two_phase               0
+missionaries            1

@@ -112,9 +112,31 @@ fn domainOf(comptime T: type) []const T {
                 const final = arr;
                 return &final;
             },
+            .@"struct" => {
+                var arr: [domainLen(T)]T = undefined;
+                for (&arr, 0..) |*v, i| v.* = valueAt(T, i);
+                const final = arr;
+                return &final;
+            },
             else => @compileError("tla-zig: no finite set of values for type " ++ @typeName(T) ++
-                "; use bool, an integer type, an enum, an optional or an array of these"),
+                "; use bool, an integer type, an enum, an optional, an array or a struct of these"),
         }
+    }
+}
+
+/// The fields of struct `T` that hold state: every field but `comptime` ones.
+fn stateFields(comptime T: type) []const usize {
+    return comptime stateFieldsOf(T);
+}
+
+fn stateFieldsOf(comptime T: type) []const usize {
+    comptime {
+        const info = @typeInfo(T).@"struct";
+        var out: []const usize = &.{};
+        for (info.field_attrs, 0..) |attr, i| {
+            if (!attr.@"comptime") out = out ++ .{i};
+        }
+        return out;
     }
 }
 
@@ -129,8 +151,13 @@ pub fn domainLen(comptime T: type) usize {
         .@"enum" => |e| e.field_names.len,
         .optional => |o| domainLen(o.child) + 1,
         .array => |a| std.math.pow(usize, domainLen(a.child), a.len),
+        .@"struct" => |s| blk: {
+            var n: usize = 1;
+            inline for (comptime stateFields(T)) |f| n *= domainLen(s.field_types[f]);
+            break :blk n;
+        },
         else => @compileError("tla-zig: no finite set of values for type " ++ @typeName(T) ++
-            "; use bool, an integer type, an enum, an optional or an array of these"),
+            "; use bool, an integer type, an enum, an optional, an array or a struct of these"),
     };
 }
 
@@ -156,6 +183,17 @@ pub fn valueAt(comptime T: type, i: usize) T {
             }
             return r;
         },
+        .@"struct" => |s| {
+            var r: T = undefined;
+            var rest = i;
+            inline for (comptime stateFields(T)) |f| {
+                const F = s.field_types[f];
+                const d = domainLen(F);
+                @field(r, s.field_names[f]) = valueAt(F, rest % d);
+                rest /= d;
+            }
+            return r;
+        },
         else => comptime unreachable,
     }
 }
@@ -174,16 +212,40 @@ fn slotCount(comptime T: type) usize {
             else => @compileError("tla-zig: optionals of " ++ @typeName(o.child) ++ " are not supported in state"),
         },
         .array => |a| a.len * slotCount(a.child),
+        .@"struct" => |s| blk: {
+            var n: usize = 0;
+            inline for (comptime stateFields(T)) |f| n += slotCount(s.field_types[f]);
+            break :blk n;
+        },
         else => @compileError("tla-zig: state of type " ++ @typeName(T) ++
-            " is not supported; use bool, an integer type, an enum, an optional or an array of these"),
+            " is not supported; use bool, an integer type, an enum, an optional, an array or a struct of these"),
     };
 }
 
+/// Encodes one scalar. A value left `undefined` inside a larger value (such
+/// as `.buffer = undefined` in a struct) can hold bits outside its type; it
+/// is read as some valid value of the type, the same one every time.
 fn encodeScalar(comptime T: type, v: T) i64 {
     return switch (@typeInfo(T)) {
         .bool => @intFromBool(v),
-        .int => |i| if (i.bits == 64 and i.signedness == .unsigned) @bitCast(v) else @intCast(v),
-        .@"enum" => @intCast(@backingInt(v)),
+        .int => |i| if (i.bits == 64 and i.signedness == .unsigned)
+            @bitCast(v)
+        else if (i.bits == 64)
+            v
+        else blk: {
+            const wide: u64 = @bitCast(@as(i64, @intCast(v)));
+            const U = @Int(.unsigned, i.bits);
+            const t: T = @bitCast(@as(U, @truncate(wide)));
+            break :blk t;
+        },
+        .@"enum" => |e| blk: {
+            const raw = @backingInt(v);
+            inline for (e.field_names) |n| {
+                if (raw == @backingInt(@field(T, n))) break :blk @intCast(raw);
+            }
+            if (e.mode == .nonexhaustive) break :blk @intCast(raw);
+            break :blk @intCast(@backingInt(@field(T, e.field_names[0])));
+        },
         else => unreachable,
     };
 }
@@ -204,6 +266,15 @@ fn encode(comptime T: type, v: T, out: []i64) void {
             const k = slotCount(a.child);
             inline for (0..a.len) |i| encode(a.child, v[i], out[i * k .. (i + 1) * k]);
         },
+        .@"struct" => |s| {
+            comptime var at: usize = 0;
+            inline for (comptime stateFields(T)) |f| {
+                const F = s.field_types[f];
+                const k = comptime slotCount(F);
+                encode(F, @field(v, s.field_names[f]), out[at .. at + k]);
+                at += k;
+            }
+        },
         else => out[0] = encodeScalar(T, v),
     }
 }
@@ -215,6 +286,17 @@ fn decode(comptime T: type, in: []const i64) T {
             const k = slotCount(a.child);
             var r: T = undefined;
             inline for (0..a.len) |i| r[i] = decode(a.child, in[i * k .. (i + 1) * k]);
+            return r;
+        },
+        .@"struct" => |s| {
+            var r: T = undefined;
+            comptime var at: usize = 0;
+            inline for (comptime stateFields(T)) |f| {
+                const F = s.field_types[f];
+                const k = comptime slotCount(F);
+                @field(r, s.field_names[f]) = decode(F, in[at .. at + k]);
+                at += k;
+            }
             return r;
         },
         else => return decodeScalar(T, in[0]),
@@ -232,6 +314,14 @@ pub fn formatValue(comptime T: type, v: T, w: *Writer) Writer.Error!void {
             inline for (0..a.len) |i| {
                 if (i > 0) try w.writeAll(", ");
                 try formatValue(a.child, v[i], w);
+            }
+            try w.writeAll(" }");
+        },
+        .@"struct" => |s| {
+            try w.writeAll(".{");
+            inline for (comptime stateFields(T), 0..) |f, i| {
+                try w.print("{s} .{s} = ", .{ if (i > 0) "," else "", s.field_names[f] });
+                try formatValue(s.field_types[f], @field(v, s.field_names[f]), w);
             }
             try w.writeAll(" }");
         },

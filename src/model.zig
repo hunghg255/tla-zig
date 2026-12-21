@@ -19,6 +19,9 @@ pub const Type = union(enum) {
     error_void,
     /// A type the translation can't name; only fine where its value is unused.
     unknown,
+    /// A type only the native engine checks, such as a struct or a type
+    /// from another file; holds the type's source text.
+    native_only: []const u8,
 
     pub const Int = struct { signed: bool, bits: u16 };
     pub const Array = struct { len: usize, child: *const Type };
@@ -26,6 +29,7 @@ pub const Type = union(enum) {
     pub fn eql(a: Type, b: Type) bool {
         return switch (a) {
             .bool, .comptime_int, .void, .error_void, .unknown => std.meta.activeTag(a) == std.meta.activeTag(b),
+            .native_only => |n| b == .native_only and std.mem.eql(u8, n, b.native_only),
             .int => |i| b == .int and b.int.signed == i.signed and b.int.bits == i.bits,
             .enum_type => |e| b == .enum_type and b.enum_type == e,
             .optional => |o| b == .optional and o.eql(b.optional.*),
@@ -41,6 +45,8 @@ pub const Type = union(enum) {
 pub const Enum = struct {
     name: []const u8,
     fields: []const []const u8,
+    /// The integer value of each field, as `@intFromEnum` gives it.
+    values: []const i128,
 };
 
 pub const Const = struct {
@@ -173,6 +179,15 @@ const Reader = struct {
         }
     }
 
+    /// The type of a state variable. A type the translation doesn't know is
+    /// left to the native engine, which reports it if it can't check it.
+    fn stateType(r: *Reader, node: Ast.Node.Index) Error!Type {
+        return r.resolveType(node) catch |err| switch (err) {
+            error.ModelError => .{ .native_only = r.slice(node) },
+            else => err,
+        };
+    }
+
     pub fn resolveType(r: *Reader, node: Ast.Node.Index) Error!Type {
         const t = r.tree;
         switch (t.nodeTag(node)) {
@@ -212,18 +227,32 @@ const Reader = struct {
         }
     }
 
-    fn enumFields(r: *Reader, node: Ast.Node.Index) Error!?[]const []const u8 {
+    fn enumDecl(r: *Reader, name: []const u8, node: Ast.Node.Index) Error!?Enum {
         const t = r.tree;
         var buf: [2]Ast.Node.Index = undefined;
         const cd = t.fullContainerDecl(&buf, node) orelse return null;
         if (t.tokenTag(cd.ast.main_token) != .keyword_enum) return null;
         var fields: std.ArrayList([]const u8) = .empty;
+        var values: std.ArrayList(i128) = .empty;
+        var next: i128 = 0;
         for (cd.ast.members) |member| {
             const cf = t.fullContainerField(member) orelse continue;
-            if (cf.ast.value_expr != .none) return r.fail(member, "enum fields with explicit values are not supported", .{});
+            if (cf.ast.value_expr.unwrap()) |v| next = r.intLiteral(v) orelse
+                return r.fail(member, "enum field values must be number literals", .{});
             try fields.append(r.a, t.tokenSlice(cf.ast.main_token));
+            try values.append(r.a, next);
+            next += 1;
         }
-        return fields.items;
+        return .{ .name = name, .fields = fields.items, .values = values.items };
+    }
+
+    fn intLiteral(r: *Reader, node: Ast.Node.Index) ?i128 {
+        const t = r.tree;
+        return switch (t.nodeTag(node)) {
+            .number_literal => std.fmt.parseInt(i128, t.tokenSlice(t.nodeMainToken(node)), 0) catch null,
+            .negation => if (r.intLiteral(t.nodeData(node).node)) |v| -v else null,
+            else => null,
+        };
     }
 
     fn stringList(r: *Reader, node: Ast.Node.Index) Error![]const []const u8 {
@@ -313,8 +342,8 @@ pub fn read(a: Allocator, tree: *const Ast, path: []const u8, diag: *Diagnostic)
             config_node = init_node;
             continue;
         }
-        if (try r.enumFields(init_node)) |fields| {
-            try r.enums.append(a, .{ .name = name, .fields = fields });
+        if (try r.enumDecl(name, init_node)) |e| {
+            try r.enums.append(a, e);
             continue;
         }
         try r.consts.append(a, .{ .name = name, .node = init_node, .ty = vd.ast.type_node.unwrap() });
@@ -338,7 +367,7 @@ pub fn read(a: Allocator, tree: *const Ast, path: []const u8, diag: *Diagnostic)
                 std.mem.eql(u8, t.tokenSlice(t.nodeMainToken(init_node)), "undefined");
             try vars.append(a, .{
                 .name = name,
-                .ty = try r.resolveType(type_node),
+                .ty = try r.stateType(type_node),
                 .init = if (is_undefined) null else init_node,
                 .node = decl,
             });
@@ -361,7 +390,7 @@ pub fn read(a: Allocator, tree: *const Ast, path: []const u8, diag: *Diagnostic)
             const pname = if (p.name_token) |tok| t.tokenSlice(tok) else "_";
             const ty = r.resolveType(ty_node) catch |err| switch (err) {
                 error.ModelError => if (proto.visib_token != null and !contains(config.ignore, name))
-                    return err
+                    Type{ .native_only = r.slice(ty_node) }
                 else blk: {
                     generic = true;
                     break :blk Type.unknown;
