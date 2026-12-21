@@ -39,10 +39,13 @@ Values tried: bool both; u0..u3 / i1..i3 every value; wider ints 0..3 or
 every combination of fields. Choose narrow types (`u2`, an enum) so the
 values that matter are tried.
 
-State may be a struct, including types from other files or std
-(`std.EnumSet`, `std.bit_set.IntegerBitSet`, a vendored ring buffer): import
-the real code and call it from actions. Struct state is checked by the
-native engine only; the TLA+ translation reports that it can't handle it.
+State may be a struct. Structs declared in the model file, and their
+methods (`self: S`, `*const S`, `*S`, `Self = @This()`), work in both
+engines; they become TLA+ records. Structs from other files or std
+(`std.EnumSet`, `std.bit_set.IntegerBitSet`, a vendored ring buffer) work in
+the native engine: import the real code and call it from actions. Don't let a
+`*S` method read its receiver's state variable by name, and call `*S`
+methods in their own statement, or the translation refuses the file.
 
 Concurrency: give each worker a program counter (an enum, or an array of
 them) and make one action run one step of one worker: `pub fn step(w: u1)`.

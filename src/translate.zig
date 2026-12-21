@@ -52,6 +52,8 @@ const Path = struct {
     status: Status = .running,
     ret: ?Sym = null,
     frame: u32 = 0,
+    /// After a method with a `*S` receiver returns: the receiver's value.
+    self_out: ?Sym = null,
 
     fn clone(p: *const Path, a: Allocator) !Path {
         return .{
@@ -62,6 +64,7 @@ const Path = struct {
             .status = p.status,
             .ret = p.ret,
             .frame = p.frame,
+            .self_out = p.self_out,
         };
     }
 };
@@ -96,6 +99,8 @@ pub const Translator = struct {
     depth: u32 = 0,
     next_frame: u32 = 1,
     ret_types: std.ArrayList(Type) = .empty,
+    /// The struct whose method is being translated, so `Self` names it.
+    this: ?usize = null,
 
     // -- helpers --------------------------------------------------------------
 
@@ -174,6 +179,13 @@ pub const Translator = struct {
                 break :blk self.print("({s} \\cup {{NULL}})", .{try self.domainText(o.*)});
             },
             .array => |arr| self.print("[0..{d} -> {s}]", .{ arr.len -| 1, try self.domainText(arr.child.*) }),
+            .struct_type => |x| blk: {
+                const st = self.m.structs[x];
+                if (st.fields.len == 0) return error.Unsupported;
+                var parts: std.ArrayList([]const u8) = .empty;
+                for (st.fields) |f| try parts.append(self.a, try self.print("{s}: {s}", .{ try self.name(f.name), try self.domainText(f.ty) }));
+                break :blk self.print("[{s}]", .{try std.mem.join(self.a, ", ", parts.items)});
+            },
             else => error.Unsupported,
         };
     }
@@ -262,6 +274,8 @@ pub const Translator = struct {
                 return .{ .expr = try self.print("({s})", .{s.expr}), .ty = s.ty, .int = s.int, .boolean = s.boolean };
             },
             .field_access => return self.fieldAccess(p, node, checks),
+            // `self.*`: the receiver, copied in and out of the method.
+            .deref => return self.expr(p, t.nodeData(node).node, want, checks),
             .array_access => {
                 const lhs_node, const idx_node = t.nodeData(node).node_and_node;
                 const arr = try self.expr(p, lhs_node, null, checks);
@@ -346,7 +360,16 @@ pub const Translator = struct {
                 var buf: [2]Node = undefined;
                 const ai = t.fullArrayInit(&buf, node).?;
                 var ty: ?Type = want;
-                if (ai.ast.type_expr.unwrap()) |tn| ty = try self.typeOf(tn);
+                if (ai.ast.type_expr.unwrap()) |tn| {
+                    const at = t.arrayType(tn);
+                    const count = at.ast.elem_count;
+                    if (t.nodeTag(count) == .identifier and std.mem.eql(u8, self.tok(count), "_")) {
+                        // `[_]T{ ... }`: the length is the number of elements.
+                        const child = try self.a.create(Type);
+                        child.* = try self.typeOf(at.ast.elem_type);
+                        ty = .{ .array = .{ .len = ai.ast.elements.len, .child = child } };
+                    } else ty = try self.typeOf(tn);
+                }
                 const at = ty orelse return self.fail(node, "tla-zig needs to know the array type here", .{});
                 if (at != .array) return self.fail(node, "expected an array", .{});
                 if (ai.ast.elements.len != at.array.len) return self.fail(node, "array literal has the wrong length", .{});
@@ -354,6 +377,7 @@ pub const Translator = struct {
                 for (ai.ast.elements) |e| try parts.append(self.a, (try self.expr(p, e, at.array.child.*, checks)).expr);
                 return .{ .expr = try self.print("[zi \\in 0..{d} |-> <<{s}>>[zi + 1]]", .{ at.array.len -| 1, try std.mem.join(self.a, ", ", parts.items) }), .ty = at };
             },
+            .struct_init_one, .struct_init_one_comma, .struct_init_dot_two, .struct_init_dot_two_comma, .struct_init_dot, .struct_init_dot_comma, .struct_init, .struct_init_comma => return self.structInit(p, node, want, checks),
             .unreachable_literal => return self.fail(node, "`unreachable` is only supported as a statement", .{}),
             .@"try" => return self.fail(node, "`try` is only supported on a call in its own statement", .{}),
             else => return self.fail(node, "tla-zig can't translate `{s}` yet; check this file with --engine native", .{t.getNodeSource(node)}),
@@ -394,7 +418,61 @@ pub const Translator = struct {
         }
         const lhs = try self.expr(p, lhs_node, null, checks);
         if (lhs.ty == .array and std.mem.eql(u8, field, "len")) return self.intSym(@intCast(lhs.ty.array.len), .{ .int = .{ .signed = false, .bits = 64 } });
+        if (lhs.ty == .struct_type) {
+            const st = self.m.structs[lhs.ty.struct_type];
+            const f = st.field(field) orelse return self.fail(node, "struct `{s}` has no field `{s}`", .{ st.name, field });
+            return .{ .expr = try self.print("{s}.{s}", .{ try self.selectable(lhs.expr), try self.name(field) }), .ty = f.ty };
+        }
         return self.fail(node, "tla-zig can't translate `{s}`", .{t.getNodeSource(node)});
+    }
+
+    /// `e`, in parentheses unless it is a name followed by `[i]` and `.f`
+    /// selectors, so `.f` or `[i]` can follow it.
+    fn selectable(self: *Translator, e: []const u8) ![]const u8 {
+        var depth: usize = 0;
+        for (e, 0..) |c, i| switch (c) {
+            '[' => depth += 1,
+            ']' => depth -|= 1,
+            '(' => if (depth == 0 or i == 0) return self.print("({s})", .{e}),
+            ' ' => if (depth == 0) return self.print("({s})", .{e}),
+            else => {},
+        };
+        if (e.len > 0 and e[0] == '[') return self.print("({s})", .{e});
+        return e;
+    }
+
+    /// A struct literal, `.{ .a = 1 }` or `T{ .a = 1 }`, as a TLA+ record.
+    /// Fields it leaves out take their default values.
+    fn structInit(self: *Translator, p: *Path, node: Node, want: ?Type, checks: *Checks) Error!Sym {
+        const t = self.t;
+        var buf: [2]Node = undefined;
+        const si = t.fullStructInit(&buf, node).?;
+        var ty: ?Type = want;
+        if (si.ast.type_expr.unwrap()) |tn| ty = try self.typeOf(tn);
+        const st_ty = ty orelse return self.fail(node, "tla-zig needs to know the struct type here", .{});
+        if (st_ty == .array and si.ast.fields.len == 0 and st_ty.array.len == 0) return .{ .expr = "<<>>", .ty = st_ty };
+        if (st_ty != .struct_type) return self.fail(node, "expected a struct", .{});
+        const st = self.m.structs[st_ty.struct_type];
+        for (si.ast.fields) |fnode| {
+            const fname = t.tokenSlice(t.firstToken(fnode) - 2);
+            if (st.field(fname) == null) return self.fail(fnode, "struct `{s}` has no field `{s}`", .{ st.name, fname });
+        }
+        var parts: std.ArrayList([]const u8) = .empty;
+        for (st.fields) |f| {
+            var value: ?Node = null;
+            for (si.ast.fields) |fnode| {
+                if (std.mem.eql(u8, t.tokenSlice(t.firstToken(fnode) - 2), f.name)) value = fnode;
+            }
+            const v: Sym = if (value) |vn|
+                try self.expr(p, vn, f.ty, checks)
+            else if (f.default) |dn| blk: {
+                var empty = Path{ .state = &.{} };
+                break :blk try self.expr(&empty, dn, f.ty, checks);
+            } else return self.fail(node, "missing field `{s}` of struct `{s}`", .{ f.name, st.name });
+            try parts.append(self.a, try self.print("{s} |-> {s}", .{ try self.name(f.name), v.expr }));
+        }
+        if (parts.items.len == 0) return self.fail(node, "empty structs are not translated", .{});
+        return .{ .expr = try self.print("[{s}]", .{try std.mem.join(self.a, ", ", parts.items)}), .ty = st_ty };
     }
 
     fn boundsCheck(self: *Translator, idx: Sym, len: usize, checks: *Checks, node: Node) !void {
@@ -424,6 +502,7 @@ pub const Translator = struct {
             r = try self.expr(p, rhs_node, l.ty, checks);
         }
         if (l.ty == .array or r.ty == .array) return self.fail(node, "compare arrays with std.mem.eql in the native engine; the translation can't", .{});
+        if (l.ty == .struct_type or r.ty == .struct_type) return self.fail(node, "structs can't be compared with `==`", .{});
         const op: []const u8 = switch (t.nodeTag(node)) {
             .equal_equal => "=",
             .bang_equal => "#",
@@ -663,12 +742,76 @@ pub const Translator = struct {
 
     // -- calls ----------------------------------------------------------------------
 
-    fn callTarget(self: *Translator, node: Node) ?struct { f: usize, args: []const Node } {
+    const Target = struct {
+        f: usize,
+        args: []const Node,
+        /// `x` in `x.method(...)`: the method's first argument.
+        recv: ?Node = null,
+    };
+
+    /// The function a call runs: one in this file, or a method of a struct
+    /// declared in this file.
+    fn callTarget(self: *Translator, p: *Path, node: Node) ?Target {
+        const t = self.t;
         var buf: [1]Node = undefined;
-        const call = self.t.fullCall(&buf, node) orelse return null;
-        if (self.t.nodeTag(call.ast.fn_expr) != .identifier) return null;
-        const f = self.m.findFn(self.tok(call.ast.fn_expr)) orelse return null;
-        return .{ .f = f, .args = self.a.dupe(Node, call.ast.params) catch return null };
+        const call = t.fullCall(&buf, node) orelse return null;
+        const args = self.a.dupe(Node, call.ast.params) catch return null;
+        const fn_expr = call.ast.fn_expr;
+        if (t.nodeTag(fn_expr) == .identifier) {
+            const n = self.tok(fn_expr);
+            // Inside a struct, a bare name can be one of its functions.
+            if (self.this) |x| if (self.m.findMethod(x, n)) |f| return .{ .f = f, .args = args };
+            const f = self.m.findFn(n) orelse return null;
+            return .{ .f = f, .args = args };
+        }
+        if (t.nodeTag(fn_expr) != .field_access) return null;
+        const lhs, const name_tok = t.nodeData(fn_expr).node_and_token;
+        const method = t.tokenSlice(name_tok);
+        // `S.method(...)`: called like a plain function.
+        if (t.nodeTag(lhs) == .identifier) {
+            const n = self.tok(lhs);
+            var owner: ?usize = self.m.findStruct(n);
+            if (self.this) |x| for (self.m.structs[x].self_names) |sn| if (std.mem.eql(u8, sn, n)) {
+                owner = x;
+            };
+            if (owner) |o| if (lookupLocal(p, n) == null and self.m.findVar(n) == null) {
+                const f = self.m.findMethod(o, method) orelse return null;
+                return .{ .f = f, .args = args };
+            };
+        }
+        // `x.method(...)`: needs the type of `x`.
+        const saved = self.diag.*;
+        var checks: Checks = .empty;
+        const recv = self.expr(p, lhs, null, &checks) catch {
+            self.diag.* = saved;
+            return null;
+        };
+        if (recv.ty != .struct_type) return null;
+        const f = self.m.findMethod(recv.ty.struct_type, method) orelse return null;
+        return .{ .f = f, .args = args, .recv = lhs };
+    }
+
+    /// The arguments of a call, the receiver of a method first. For a `*S`
+    /// receiver, also where to write the receiver back.
+    fn callArgs(self: *Translator, p: *Path, target: Target, node: Node, checks: *Checks) Error!struct { args: []Sym, recv: ?Place } {
+        const f = self.m.fns[target.f];
+        var args: std.ArrayList(Sym) = .empty;
+        var params = f.params;
+        var recv_place: ?Place = null;
+        if (target.recv) |rn| {
+            if (f.params.len == 0) return self.fail(node, "`{s}` takes no receiver", .{f.name});
+            if (f.self_ptr) {
+                const pl = try self.place(p, rn, checks);
+                try args.append(self.a, pl.current);
+                recv_place = pl;
+            } else {
+                try args.append(self.a, try self.expr(p, rn, f.params[0].ty, checks));
+            }
+            params = f.params[1..];
+        }
+        if (target.args.len != params.len) return self.fail(node, "wrong number of arguments to `{s}`", .{f.name});
+        for (target.args, params) |an, param| try args.append(self.a, try self.expr(p, an, param.ty, checks));
+        return .{ .args = args.items, .recv = recv_place };
     }
 
     fn isStdCall(self: *Translator, node: Node, comptime dotted: []const u8) ?[]const Node {
@@ -691,12 +834,11 @@ pub const Translator = struct {
             if (ty != .int) return self.fail(node, "minInt needs an integer type", .{});
             return self.intSym(model.typeRange(ty.int).lo, .comptime_int);
         }
-        const target = self.callTarget(node) orelse return self.fail(node, "tla-zig can only translate calls to functions in this file", .{});
+        const target = self.callTarget(p, node) orelse return self.fail(node, "tla-zig can only translate calls to functions in this file", .{});
         const f = self.m.fns[target.f];
         if (f.ret == .error_void or f.ret == .void) return self.fail(node, "call `{s}` in its own statement", .{f.name});
-        var args: std.ArrayList(Sym) = .empty;
-        for (target.args, f.params) |an, param| try args.append(self.a, try self.expr(p, an, param.ty, checks));
-        return self.foldCall(p, target.f, args.items, node, checks);
+        const ca = try self.callArgs(p, target, node, checks);
+        return self.foldCall(p, target.f, ca.args, node, checks);
     }
 
     fn foldCall(self: *Translator, p: *Path, fi: usize, args: []const Sym, node: Node, checks: *Checks) Error!Sym {
@@ -713,6 +855,8 @@ pub const Translator = struct {
             for (q.state, p.state) |x, y| {
                 if (!std.mem.eql(u8, x.expr, y.expr)) return self.fail(node, "`{s}` changes state, so it must be called in its own statement", .{f.name});
             }
+            if (q.self_out) |so| if (q.status != .panicked and !std.mem.eql(u8, so.expr, args[0].expr))
+                return self.fail(node, "`{s}` changes its receiver, so it must be called in its own statement", .{f.name});
             const value: []const u8 = switch (q.status) {
                 .panicked => "FALSE",
                 .returned => (q.ret orelse return self.fail(node, "`{s}` must return a value", .{f.name})).expr,
@@ -761,14 +905,19 @@ pub const Translator = struct {
         const saved_frame = p.frame;
         p.frame = self.next_frame;
         self.next_frame += 1;
-        for (f.params, args) |param, arg| {
-            try p.locals.append(self.a, .{ .name = param.name, .val = .{ .expr = arg.expr, .ty = param.ty, .int = arg.int, .boolean = arg.boolean }, .mutable = false });
+        for (f.params, args, 0..) |param, arg, i| {
+            const mutable = i == 0 and f.self_ptr;
+            try p.locals.append(self.a, .{ .name = param.name, .val = .{ .expr = arg.expr, .ty = param.ty, .int = arg.int, .boolean = arg.boolean }, .mutable = mutable });
         }
+        const saved_this = self.this;
+        self.this = f.owner;
+        defer self.this = saved_this;
         var paths: Paths = .empty;
         try paths.append(self.a, p);
         paths = try self.block(paths, f.body);
         paths = try self.runDefers(paths);
         for (paths.items) |*q| {
+            q.self_out = if (f.self_ptr) q.locals.items[saved_locals].val else null;
             q.locals.shrinkRetainingCapacity(saved_locals);
             q.frame = saved_frame;
             if (q.status == .running) q.status = .returned;
@@ -967,17 +1116,17 @@ pub const Translator = struct {
             .while_simple, .while_cont, .@"while" => try self.whileLoop(p, node, out),
             .@"try" => {
                 const inner = t.nodeData(node).node;
-                const target = self.callTarget(inner) orelse return self.fail(node, "`try` is only translated on calls to functions in this file", .{});
+                const target = self.callTarget(&p, inner) orelse return self.fail(node, "`try` is only translated on calls to functions in this file", .{});
                 var results: std.ArrayList(Valued) = .empty;
-                try self.callStmt(p, inner, target.f, target.args, &results);
+                try self.callStmt(p, inner, target, &results);
                 for (results.items) |r| try out.append(self.a, r.path);
             },
             .@"catch" => {
                 const lhs, const rhs = t.nodeData(node).node_and_node;
-                const target = self.callTarget(lhs) orelse return self.fail(node, "`catch` is only translated on calls to functions in this file", .{});
+                const target = self.callTarget(&p, lhs) orelse return self.fail(node, "`catch` is only translated on calls to functions in this file", .{});
                 if (t.tokenTag(t.nodeMainToken(node) + 1) == .pipe) return self.fail(node, "`catch |err|` is not translated", .{});
                 var results: std.ArrayList(Valued) = .empty;
-                try self.callStmt(p, lhs, target.f, target.args, &results);
+                try self.callStmt(p, lhs, target, &results);
                 for (results.items) |r| {
                     var q = r.path;
                     if (q.status == .errored) {
@@ -1002,9 +1151,9 @@ pub const Translator = struct {
                     try out.append(self.a, p);
                     return;
                 }
-                const target = self.callTarget(node) orelse return self.fail(node, "tla-zig can only translate calls to functions in this file", .{});
+                const target = self.callTarget(&p, node) orelse return self.fail(node, "tla-zig can only translate calls to functions in this file", .{});
                 var results: std.ArrayList(Valued) = .empty;
-                try self.callStmt(p, node, target.f, target.args, &results);
+                try self.callStmt(p, node, target, &results);
                 for (results.items) |r| try out.append(self.a, r.path);
             },
             .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
@@ -1046,10 +1195,10 @@ pub const Translator = struct {
             inner = t.nodeData(inner).node;
             is_try = true;
         }
-        if (self.callTarget(inner)) |target| {
+        if (self.callTarget(&p, inner)) |target| {
             const f = self.m.fns[target.f];
-            if (is_try or f.ret == .void or f.ret == .error_void or self.changesState(target.f)) {
-                try self.callStmt(p, inner, target.f, target.args, out);
+            if (is_try or f.ret == .void or f.ret == .error_void or f.self_ptr or self.changesState(target.f)) {
+                try self.callStmt(p, inner, target, out);
                 return;
             }
         }
@@ -1101,28 +1250,62 @@ pub const Translator = struct {
                 const next = t.tokenTag(i + 1);
                 switch (next) {
                     .equal, .plus_equal, .minus_equal, .asterisk_equal, .slash_equal, .percent_equal, .plus_percent_equal, .minus_percent_equal, .asterisk_percent_equal, .plus_pipe_equal, .minus_pipe_equal, .asterisk_pipe_equal, .l_bracket => return true,
+                    // `x.f = v` or `x.method()`: say yes if it might write.
+                    .period => {
+                        var j = i + 1;
+                        while (j <= last) : (j += 1) switch (t.tokenTag(j)) {
+                            .semicolon, .l_brace, .r_brace => break,
+                            .equal, .plus_equal, .minus_equal, .asterisk_equal, .slash_equal, .percent_equal, .plus_percent_equal, .minus_percent_equal, .asterisk_percent_equal, .plus_pipe_equal, .minus_pipe_equal, .asterisk_pipe_equal, .l_paren => return true,
+                            else => {},
+                        };
+                    },
                     else => {},
                 }
             }
-            if (self.m.findFn(n)) |fi| {
-                if (t.tokenTag(i + 1) == .l_paren and self.writesState(self.m.fns[fi].body, depth + 1)) return true;
+            if (t.tokenTag(i + 1) == .l_paren) {
+                for (self.m.fns) |f| {
+                    if (!std.mem.eql(u8, f.name, n)) continue;
+                    if (self.writesState(f.body, depth + 1)) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// Whether the code at `node`, or a function it calls, names `name`.
+    fn mentions(self: *Translator, node: Node, target: []const u8, depth: u32) bool {
+        if (depth > max_inline_depth) return false;
+        const t = self.t;
+        var i = t.firstToken(node);
+        while (i <= t.lastToken(node)) : (i += 1) {
+            if (t.tokenTag(i) != .identifier) continue;
+            const n = t.tokenSlice(i);
+            if (std.mem.eql(u8, n, target)) return true;
+            if (t.tokenTag(i + 1) == .l_paren) {
+                for (self.m.fns) |f| {
+                    if (std.mem.eql(u8, f.name, n) and self.mentions(f.body, target, depth + 1)) return true;
+                }
             }
         }
         return false;
     }
 
     /// A call in its own statement, or as the value of an assignment.
-    fn callStmt(self: *Translator, p_in: Path, node: Node, fi: usize, arg_nodes: []const Node, out: *std.ArrayList(Valued)) Error!void {
+    fn callStmt(self: *Translator, p_in: Path, node: Node, target: Target, out: *std.ArrayList(Valued)) Error!void {
         var p = p_in;
+        const fi = target.f;
         const f = self.m.fns[fi];
-        if (arg_nodes.len != f.params.len) return self.fail(node, "wrong number of arguments to `{s}`", .{f.name});
         var checks: Checks = .empty;
-        var args: std.ArrayList(Sym) = .empty;
-        for (arg_nodes, f.params) |an, param| try args.append(self.a, try self.expr(&p, an, param.ty, &checks));
+        const ca = try self.callArgs(&p, target, node, &checks);
         try self.addChecks(&p, checks);
-        const results = try self.runFunction(&p, fi, args.items, node);
+        if (ca.recv) |pl| if (pl.is_state != null and self.mentions(f.body, pl.root, 0))
+            return self.fail(node, "`{s}` reads `{s}` directly while changing it through its receiver; the translation can't follow that", .{ f.name, pl.root });
+        const results = try self.runFunction(&p, fi, ca.args, node);
         for (results.items) |r| {
             var q = r;
+            // A `*S` receiver keeps the method's changes, also on an error.
+            if (ca.recv) |pl| if (q.status != .panicked) try self.store(&q, pl, q.self_out.?);
+            q.self_out = null;
             const v = q.ret orelse Sym{ .expr = "<void>", .ty = .void };
             switch (q.status) {
                 .returned => q.status = .running,
@@ -1137,7 +1320,8 @@ pub const Translator = struct {
     const Place = struct {
         root: []const u8,
         is_state: ?usize,
-        indices: []const Sym,
+        /// The TLA+ selectors from the root to this place: `[i]` or `.f`.
+        sel: []const []const u8,
         ty: Type,
         current: Sym,
     };
@@ -1149,9 +1333,9 @@ pub const Translator = struct {
                 const n = self.tok(node);
                 if (lookupLocal(p, n)) |b| {
                     if (!b.mutable) return self.fail(node, "`{s}` is a constant", .{n});
-                    return .{ .root = n, .is_state = null, .indices = &.{}, .ty = b.val.ty, .current = b.val };
+                    return .{ .root = n, .is_state = null, .sel = &.{}, .ty = b.val.ty, .current = b.val };
                 }
-                if (self.m.findVar(n)) |i| return .{ .root = n, .is_state = i, .indices = &.{}, .ty = self.m.vars[i].ty, .current = p.state[i] };
+                if (self.m.findVar(n)) |i| return .{ .root = n, .is_state = i, .sel = &.{}, .ty = self.m.vars[i].ty, .current = p.state[i] };
                 return self.fail(node, "can't assign to `{s}`", .{n});
             },
             .array_access => {
@@ -1160,18 +1344,37 @@ pub const Translator = struct {
                 if (base.ty != .array) return self.fail(node, "only arrays can be indexed", .{});
                 const idx = try self.expr(p, idx_node, .{ .int = .{ .signed = false, .bits = 64 } }, checks);
                 try self.boundsCheck(idx, base.ty.array.len, checks, node);
-                var indices: std.ArrayList(Sym) = .empty;
-                try indices.appendSlice(self.a, base.indices);
-                try indices.append(self.a, idx);
+                var sel: std.ArrayList([]const u8) = .empty;
+                try sel.appendSlice(self.a, base.sel);
+                try sel.append(self.a, try self.print("[{s}]", .{idx.expr}));
                 return .{
                     .root = base.root,
                     .is_state = base.is_state,
-                    .indices = indices.items,
+                    .sel = sel.items,
                     .ty = base.ty.array.child.*,
                     .current = .{ .expr = try self.print("{s}[{s}]", .{ base.current.expr, idx.expr }), .ty = base.ty.array.child.* },
                 };
             },
+            .field_access => {
+                const lhs_node, const field_tok = t.nodeData(node).node_and_token;
+                const field = t.tokenSlice(field_tok);
+                const base = try self.place(p, lhs_node, checks);
+                if (base.ty != .struct_type) return self.fail(node, "tla-zig can't assign to `{s}`", .{t.getNodeSource(node)});
+                const st = self.m.structs[base.ty.struct_type];
+                const f = st.field(field) orelse return self.fail(node, "struct `{s}` has no field `{s}`", .{ st.name, field });
+                var sel: std.ArrayList([]const u8) = .empty;
+                try sel.appendSlice(self.a, base.sel);
+                try sel.append(self.a, try self.print(".{s}", .{try self.name(field)}));
+                return .{
+                    .root = base.root,
+                    .is_state = base.is_state,
+                    .sel = sel.items,
+                    .ty = f.ty,
+                    .current = .{ .expr = try self.print("{s}.{s}", .{ try self.selectable(base.current.expr), try self.name(field) }), .ty = f.ty },
+                };
+            },
             .grouped_expression => return self.place(p, t.nodeData(node).node_and_token[0], checks),
+            .deref => return self.place(p, t.nodeData(node).node, checks),
             else => return self.fail(node, "tla-zig can't assign to `{s}`", .{t.getNodeSource(node)}),
         }
     }
@@ -1179,11 +1382,10 @@ pub const Translator = struct {
     fn store(self: *Translator, p: *Path, pl: Place, v: Sym) !void {
         var val = v;
         val.ty = pl.ty;
-        if (pl.indices.len > 0) {
+        if (pl.sel.len > 0) {
             const root_val = if (pl.is_state) |i| p.state[i] else lookupLocal(p, pl.root).?.val;
-            var sel: std.ArrayList(u8) = .empty;
-            for (pl.indices) |idx| try sel.appendSlice(self.a, try self.print("[{s}]", .{idx.expr}));
-            val = .{ .expr = try self.print("[{s} EXCEPT !{s} = {s}]", .{ root_val.expr, sel.items, v.expr }), .ty = root_val.ty };
+            const sel = try std.mem.concat(self.a, u8, pl.sel);
+            val = .{ .expr = try self.print("[{s} EXCEPT !{s} = {s}]", .{ root_val.expr, sel, v.expr }), .ty = root_val.ty };
         }
         if (pl.is_state) |i| {
             p.state[i] = val;
@@ -1649,6 +1851,11 @@ const TypeReader = struct {
                     if (std.fmt.parseInt(u16, n[1..], 10)) |bits| return .{ .int = .{ .signed = n[0] == 'i', .bits = bits } } else |_| {}
                 }
                 if (tr.m.findEnum(n)) |e| return .{ .enum_type = e };
+                if (tr.this) |x| for (tr.m.structs[x].self_names) |sn| if (std.mem.eql(u8, sn, n)) return .{ .struct_type = x };
+                if (tr.m.findStruct(n)) |x| {
+                    if (!tr.m.structs[x].ok) return tr.fail(node, "the translation can't handle struct `{s}` yet", .{n});
+                    return .{ .struct_type = x };
+                }
                 return tr.fail(node, "unknown type `{s}`", .{n});
             },
             .optional_type => {
@@ -1665,6 +1872,10 @@ const TypeReader = struct {
                 const n = try tr.expr(&empty, at.ast.elem_count, null, &checks);
                 const len = n.int orelse return tr.fail(node, "array length must be a constant", .{});
                 return .{ .array = .{ .len = @intCast(len), .child = child } };
+            },
+            .builtin_call_two => {
+                if (tr.this) |x| if (std.mem.eql(u8, t.tokenSlice(t.nodeMainToken(node)), "@This")) return .{ .struct_type = x };
+                return tr.fail(node, "tla-zig can't translate the type `{s}`", .{t.getNodeSource(node)});
             },
             else => return tr.fail(node, "tla-zig can't translate the type `{s}`", .{t.getNodeSource(node)}),
         }

@@ -177,3 +177,32 @@ test "expectPass" {
     try tla.expectPass(Job, .{ .stats = false });
     try std.testing.expectError(error.ModelCheckFailed, tla.expectPass(Lost, .{ .stats = false }));
 }
+
+const Pair = struct { a: u2, b: ?bool };
+
+test "struct domains" {
+    try std.testing.expectEqual(@as(usize, 12), tla.domain(Pair).len);
+    try std.testing.expectEqual(@as(usize, 144), tla.domain([2]Pair).len);
+}
+
+const Buffer = struct {
+    pub const Slots = struct { items: [2]u2, len: u2 };
+    pub var buf: Slots = .{ .items = undefined, .len = 0 };
+    pub fn push(x: u1) void {
+        if (buf.len == 2) return;
+        buf.items[buf.len] = x;
+        buf.len += 1;
+    }
+    pub fn pop() void {
+        if (buf.len == 0) return;
+        buf.len -= 1;
+    }
+    pub fn fits() bool {
+        return buf.len <= 2;
+    }
+};
+
+test "struct state, with a field left undefined" {
+    const o = try checkQuiet(Buffer, .{});
+    try std.testing.expectEqual(tla.Verdict.pass, o.verdict);
+}

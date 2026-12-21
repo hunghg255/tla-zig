@@ -264,6 +264,7 @@ fn typeName(a: Allocator, m: *const model.Model, t: model.Type) ![]const u8 {
         .int => |i| std.fmt.allocPrint(a, "{c}{d}", .{ @as(u8, if (i.signed) 'i' else 'u'), i.bits }),
         .comptime_int => "comptime_int",
         .enum_type => |e| m.enums[e].name,
+        .struct_type => |x| m.structs[x].name,
         .optional => |o| std.fmt.allocPrint(a, "?{s}", .{try typeName(a, m, o.*)}),
         .array => |arr| std.fmt.allocPrint(a, "[{d}]{s}", .{ arr.len, try typeName(a, m, arr.child.*) }),
         .void => "void",
@@ -283,6 +284,11 @@ fn domainSize(m: *const model.Model, t: model.Type) usize {
         .enum_type => |e| m.enums[e].fields.len,
         .optional => |o| domainSize(m, o.*) + 1,
         .array => |arr| std.math.pow(usize, domainSize(m, arr.child.*), arr.len),
+        .struct_type => |x| blk: {
+            var n: usize = 1;
+            for (m.structs[x].fields) |f| n *= domainSize(m, f.ty);
+            break :blk n;
+        },
         else => 0,
     };
 }
@@ -521,6 +527,7 @@ fn runTlc(ctx: Ctx, opts: Options, o: translate.Output, abs_path: []const u8, st
 
     var s: Summary = .{ .verdict = "" };
     var trace: usize = 0;
+    var initial_violation = false;
     var printing = false;
     var shown = false;
     var in_nested = false;
@@ -540,6 +547,8 @@ fn runTlc(ctx: Ctx, opts: Options, o: translate.Output, abs_path: []const u8, st
             s.distinct = std.fmt.parseInt(usize, line[start..pos], 10) catch null;
         }
         if (std.mem.startsWith(u8, line, "State ") and std.mem.indexOfScalar(u8, line, ':') != null) trace += 1;
+        // TLC prints the state but no "State 1:" header and no counts here.
+        if (std.mem.indexOf(u8, line, "is violated by the initial state") != null) initial_violation = true;
 
         if (std.mem.startsWith(u8, line, "Error:") or std.mem.startsWith(u8, line, "Model checking completed")) printing = true;
         if (std.mem.startsWith(u8, line, "Finished in") or std.mem.startsWith(u8, line, "The average outdegree") or
@@ -573,7 +582,7 @@ fn runTlc(ctx: Ctx, opts: Options, o: translate.Output, abs_path: []const u8, st
         return .{ .code = 3 };
     }
     if (!shown) try out.writeAll(res.stdout);
-    s.trace = trace;
+    s.trace = if (trace == 0 and initial_violation) 1 else trace;
     const code: u8 = if (std.mem.eql(u8, s.verdict, "pass")) 0 else 1;
     return .{ .code = code, .summary = s };
 }

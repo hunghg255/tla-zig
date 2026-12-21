@@ -19,6 +19,8 @@ pub const Type = union(enum) {
     error_void,
     /// A type the translation can't name; only fine where its value is unused.
     unknown,
+    /// A struct declared in the model file: an index into `Model.structs`.
+    struct_type: usize,
     /// A type only the native engine checks, such as a struct or a type
     /// from another file; holds the type's source text.
     native_only: []const u8,
@@ -32,6 +34,7 @@ pub const Type = union(enum) {
             .native_only => |n| b == .native_only and std.mem.eql(u8, n, b.native_only),
             .int => |i| b == .int and b.int.signed == i.signed and b.int.bits == i.bits,
             .enum_type => |e| b == .enum_type and b.enum_type == e,
+            .struct_type => |x| b == .struct_type and b.struct_type == x,
             .optional => |o| b == .optional and o.eql(b.optional.*),
             .array => |x| b == .array and b.array.len == x.len and x.child.eql(b.array.child.*),
         };
@@ -47,6 +50,28 @@ pub const Enum = struct {
     fields: []const []const u8,
     /// The integer value of each field, as `@intFromEnum` gives it.
     values: []const i128,
+};
+
+pub const Struct = struct {
+    name: []const u8,
+    fields: []const Field,
+    /// False when a field has a type tla-zig can't translate: the struct is
+    /// then left to the native engine.
+    ok: bool,
+    /// Names declared `const Self = @This();` inside the struct.
+    self_names: []const []const u8 = &.{},
+
+    pub const Field = struct {
+        name: []const u8,
+        ty: Type,
+        /// The default value, as in `count: u8 = 0`.
+        default: ?Ast.Node.Index,
+    };
+
+    pub fn field(s: Struct, n: []const u8) ?Field {
+        for (s.fields) |f| if (std.mem.eql(u8, f.name, n)) return f;
+        return null;
+    }
 };
 
 pub const Const = struct {
@@ -75,6 +100,10 @@ pub const Function = struct {
     ret: Type,
     body: Ast.Node.Index,
     node: Ast.Node.Index,
+    /// For a method: the struct it is declared in.
+    owner: ?usize = null,
+    /// A method whose first parameter is `*S`: calls change the receiver.
+    self_ptr: bool = false,
 };
 
 pub const PropertyKind = enum { eventually, always_eventually, eventually_always, leads_to };
@@ -97,6 +126,7 @@ pub const Model = struct {
     tree: *const Ast,
     path: []const u8,
     enums: []const Enum,
+    structs: []const Struct,
     consts: []const Const,
     vars: []const StateVar,
     fns: []const Function,
@@ -107,7 +137,12 @@ pub const Model = struct {
     init_fn: ?usize,
 
     pub fn findFn(m: *const Model, name: []const u8) ?usize {
-        for (m.fns, 0..) |f, i| if (std.mem.eql(u8, f.name, name)) return i;
+        for (m.fns, 0..) |f, i| if (f.owner == null and std.mem.eql(u8, f.name, name)) return i;
+        return null;
+    }
+
+    pub fn findMethod(m: *const Model, owner: usize, name: []const u8) ?usize {
+        for (m.fns, 0..) |f, i| if (f.owner == owner and std.mem.eql(u8, f.name, name)) return i;
         return null;
     }
 
@@ -118,6 +153,11 @@ pub const Model = struct {
 
     pub fn findEnum(m: *const Model, name: []const u8) ?usize {
         for (m.enums, 0..) |e, i| if (std.mem.eql(u8, e.name, name)) return i;
+        return null;
+    }
+
+    pub fn findStruct(m: *const Model, name: []const u8) ?usize {
+        for (m.structs, 0..) |x, i| if (std.mem.eql(u8, x.name, name)) return i;
         return null;
     }
 
@@ -144,12 +184,21 @@ pub const Diagnostic = struct {
 
 pub const Error = error{ ModelError, OutOfMemory };
 
+fn isStructDecl(t: *const Ast, node: Ast.Node.Index) bool {
+    var buf: [2]Ast.Node.Index = undefined;
+    const cd = t.fullContainerDecl(&buf, node) orelse return false;
+    return t.tokenTag(cd.ast.main_token) == .keyword_struct;
+}
+
 const Reader = struct {
     a: Allocator,
     tree: *const Ast,
     diag: *Diagnostic,
     enums: std.ArrayList(Enum) = .empty,
+    structs: std.ArrayList(Struct) = .empty,
     consts: std.ArrayList(Const) = .empty,
+    /// Inside a struct's methods: that struct, so `Self` and `@This()` name it.
+    this: ?usize = null,
 
     fn fail(r: *Reader, node: Ast.Node.Index, comptime fmt: []const u8, args: anytype) Error {
         r.diag.line = r.tree.tokenLocation(0, r.tree.firstToken(node)).line + 1;
@@ -204,6 +253,11 @@ const Reader = struct {
                     } else |_| {}
                 }
                 for (r.enums.items, 0..) |e, i| if (std.mem.eql(u8, e.name, name)) return .{ .enum_type = i };
+                if (r.this) |x| for (r.structs.items[x].self_names) |sn| if (std.mem.eql(u8, sn, name)) return .{ .struct_type = x };
+                for (r.structs.items, 0..) |x, i| if (std.mem.eql(u8, x.name, name)) {
+                    if (!x.ok) return r.fail(node, "tla-zig can't translate struct `{s}`: a field has a type it doesn't know", .{name});
+                    return .{ .struct_type = i };
+                };
                 return r.fail(node, "tla-zig can't check values of type `{s}`; use bool, an integer type, an enum declared in this file, an optional or an array", .{name});
             },
             .optional_type => {
@@ -223,6 +277,10 @@ const Reader = struct {
                 return .error_void;
             },
             .grouped_expression => return r.resolveType(t.nodeData(node).node_and_token[0]),
+            .builtin_call_two => {
+                if (r.this) |x| if (std.mem.eql(u8, t.tokenSlice(t.nodeMainToken(node)), "@This")) return .{ .struct_type = x };
+                return r.fail(node, "tla-zig can't check values of type `{s}`", .{r.slice(node)});
+            },
             else => return r.fail(node, "tla-zig can't check values of type `{s}`", .{r.slice(node)}),
         }
     }
@@ -244,6 +302,125 @@ const Reader = struct {
             next += 1;
         }
         return .{ .name = name, .fields = fields.items, .values = values.items };
+    }
+
+    /// A function declared at the top of the file. `null` for one tla-zig
+    /// skips: generic, or a helper with a type it doesn't know.
+    fn readFn(r: *Reader, decl: Ast.Node.Index, config: Config) Error!?Function {
+        const t = r.tree;
+        var buf: [1]Ast.Node.Index = undefined;
+        const proto_node, const body = t.nodeData(decl).node_and_node;
+        const proto = t.fullFnProto(&buf, proto_node).?;
+        const name_tok = proto.name_token orelse return null;
+        const name = t.tokenSlice(name_tok);
+        var params: std.ArrayList(Param) = .empty;
+        var it = proto.iterate(t);
+        while (it.next()) |p| {
+            const ty_node = p.type_expr orelse return null;
+            const pname = if (p.name_token) |tok| t.tokenSlice(tok) else "_";
+            const ty = r.resolveType(ty_node) catch |err| switch (err) {
+                error.ModelError => if (proto.visib_token != null and !contains(config.ignore, name))
+                    Type{ .native_only = r.slice(ty_node) }
+                else
+                    return null,
+                else => return err,
+            };
+            try params.append(r.a, .{ .name = pname, .ty = ty });
+        }
+        const ret_node = proto.ast.return_type.unwrap() orelse return null;
+        const ret: Type = r.resolveType(ret_node) catch |err| switch (err) {
+            error.ModelError => .unknown,
+            else => return err,
+        };
+        return .{
+            .name = name,
+            .is_pub = proto.visib_token != null,
+            .params = params.items,
+            .ret = ret,
+            .body = body,
+            .node = decl,
+        };
+    }
+
+    /// A function declared inside struct `owner`. The first parameter may
+    /// be `*S` or `*const S` (or `*Self`). `null` when a type is unknown:
+    /// calls to it then don't translate.
+    fn readMethod(r: *Reader, decl: Ast.Node.Index, owner: usize) Error!?Function {
+        const t = r.tree;
+        var buf: [1]Ast.Node.Index = undefined;
+        const proto_node, const body = t.nodeData(decl).node_and_node;
+        const proto = t.fullFnProto(&buf, proto_node).?;
+        const name_tok = proto.name_token orelse return null;
+        var params: std.ArrayList(Param) = .empty;
+        var self_ptr = false;
+        var it = proto.iterate(t);
+        var i: usize = 0;
+        while (it.next()) |p| : (i += 1) {
+            const ty_node = p.type_expr orelse return null;
+            const pname = if (p.name_token) |tok| t.tokenSlice(tok) else "_";
+            var tn = ty_node;
+            if (t.fullPtrType(ty_node)) |pt| {
+                if (i != 0) return null;
+                if (pt.size != .one) return null;
+                tn = pt.ast.child_type;
+                self_ptr = pt.const_token == null;
+            }
+            const ty = r.resolveType(tn) catch |err| switch (err) {
+                error.ModelError => return null,
+                else => return err,
+            };
+            if (tn != ty_node and !(ty == .struct_type and ty.struct_type == owner)) return null;
+            try params.append(r.a, .{ .name = pname, .ty = ty });
+        }
+        const ret_node = proto.ast.return_type.unwrap() orelse return null;
+        const ret: Type = r.resolveType(ret_node) catch |err| switch (err) {
+            error.ModelError => .unknown,
+            else => return err,
+        };
+        return .{
+            .name = t.tokenSlice(name_tok),
+            .is_pub = proto.visib_token != null,
+            .params = params.items,
+            .ret = ret,
+            .body = body,
+            .node = decl,
+            .owner = owner,
+            .self_ptr = self_ptr,
+        };
+    }
+
+    fn structDecl(r: *Reader, name: []const u8, node: Ast.Node.Index) Error!Struct {
+        const t = r.tree;
+        var buf: [2]Ast.Node.Index = undefined;
+        const cd = t.fullContainerDecl(&buf, node).?;
+        var fields: std.ArrayList(Struct.Field) = .empty;
+        var ok = true;
+        var self_names: std.ArrayList([]const u8) = .empty;
+        for (cd.ast.members) |member| {
+            if (t.fullVarDecl(member)) |vd| {
+                const init_node = vd.ast.init_node.unwrap() orelse continue;
+                if (t.nodeTag(init_node) == .builtin_call_two and std.mem.eql(u8, t.tokenSlice(t.nodeMainToken(init_node)), "@This"))
+                    try self_names.append(r.a, t.tokenSlice(vd.ast.mut_token + 1));
+                continue;
+            }
+            const cf = t.fullContainerField(member) orelse continue;
+            if (cf.comptime_token != null) continue;
+            const type_node = cf.ast.type_expr.unwrap() orelse {
+                ok = false;
+                continue;
+            };
+            var d: Diagnostic = .{};
+            var sub: Reader = .{ .a = r.a, .tree = r.tree, .diag = &d, .enums = r.enums, .structs = r.structs, .consts = r.consts };
+            const ty = sub.resolveType(type_node) catch |err| switch (err) {
+                error.ModelError => {
+                    ok = false;
+                    continue;
+                },
+                else => return err,
+            };
+            try fields.append(r.a, .{ .name = t.tokenSlice(cf.ast.main_token), .ty = ty, .default = cf.ast.value_expr.unwrap() });
+        }
+        return .{ .name = name, .fields = fields.items, .ok = ok, .self_names = self_names.items };
     }
 
     fn intLiteral(r: *Reader, node: Ast.Node.Index) ?i128 {
@@ -331,8 +508,9 @@ pub fn read(a: Allocator, tree: *const Ast, path: []const u8, diag: *Diagnostic)
     var r: Reader = .{ .a = a, .tree = tree, .diag = diag };
     const t = tree;
 
-    // First pass: enums and constants, so types can name them.
+    // First pass: enums, structs and constants, so types can name them.
     var config_node: ?Ast.Node.Index = null;
+    var struct_nodes: std.ArrayList(Ast.Node.Index) = .empty;
     for (t.rootDecls()) |decl| {
         const vd = t.fullVarDecl(decl) orelse continue;
         if (t.tokenTag(vd.ast.mut_token) != .keyword_const) continue;
@@ -346,7 +524,22 @@ pub fn read(a: Allocator, tree: *const Ast, path: []const u8, diag: *Diagnostic)
             try r.enums.append(a, e);
             continue;
         }
+        if (isStructDecl(t, init_node)) {
+            try r.structs.append(a, .{ .name = name, .fields = &.{}, .ok = false });
+            try struct_nodes.append(a, init_node);
+            continue;
+        }
         try r.consts.append(a, .{ .name = name, .node = init_node, .ty = vd.ast.type_node.unwrap() });
+    }
+
+    // Struct fields, once every struct's name is known. A struct whose
+    // field names a struct declared below it is read on a later round.
+    var round: usize = 0;
+    while (round <= struct_nodes.items.len) : (round += 1) {
+        for (struct_nodes.items, 0..) |n, i| {
+            if (r.structs.items[i].ok) continue;
+            r.structs.items[i] = try r.structDecl(r.structs.items[i].name, n);
+        }
     }
 
     const config: Config = if (config_node) |n| try r.readConfig(n) else .{};
@@ -374,51 +567,27 @@ pub fn read(a: Allocator, tree: *const Ast, path: []const u8, diag: *Diagnostic)
             continue;
         }
         if (t.nodeTag(decl) != .fn_decl) continue;
-        var buf: [1]Ast.Node.Index = undefined;
-        const proto_node, const body = t.nodeData(decl).node_and_node;
-        const proto = t.fullFnProto(&buf, proto_node).?;
-        const name_tok = proto.name_token orelse continue;
-        const name = t.tokenSlice(name_tok);
-        var params: std.ArrayList(Param) = .empty;
-        var it = proto.iterate(t);
-        var generic = false;
-        while (it.next()) |p| {
-            const ty_node = p.type_expr orelse {
-                generic = true;
-                break;
-            };
-            const pname = if (p.name_token) |tok| t.tokenSlice(tok) else "_";
-            const ty = r.resolveType(ty_node) catch |err| switch (err) {
-                error.ModelError => if (proto.visib_token != null and !contains(config.ignore, name))
-                    Type{ .native_only = r.slice(ty_node) }
-                else blk: {
-                    generic = true;
-                    break :blk Type.unknown;
-                },
-                else => return err,
-            };
-            try params.append(a, .{ .name = pname, .ty = ty });
+        if (try r.readFn(decl, config)) |f| try fns.append(a, f);
+    }
+
+    // Methods of the structs the translation can handle.
+    for (struct_nodes.items, 0..) |n, si| {
+        if (!r.structs.items[si].ok) continue;
+        var buf: [2]Ast.Node.Index = undefined;
+        const cd = t.fullContainerDecl(&buf, n).?;
+        r.this = si;
+        defer r.this = null;
+        for (cd.ast.members) |member| {
+            if (t.nodeTag(member) != .fn_decl) continue;
+            if (try r.readMethod(member, si)) |f| try fns.append(a, f);
         }
-        if (generic) continue;
-        const ret_node = proto.ast.return_type.unwrap() orelse continue;
-        const ret: Type = r.resolveType(ret_node) catch |err| switch (err) {
-            error.ModelError => .unknown,
-            else => return err,
-        };
-        try fns.append(a, .{
-            .name = name,
-            .is_pub = proto.visib_token != null,
-            .params = params.items,
-            .ret = ret,
-            .body = body,
-            .node = decl,
-        });
     }
 
     var m: Model = .{
         .tree = tree,
         .path = path,
         .enums = r.enums.items,
+        .structs = r.structs.items,
         .consts = r.consts.items,
         .vars = vars.items,
         .fns = fns.items,
@@ -432,7 +601,7 @@ pub fn read(a: Allocator, tree: *const Ast, path: []const u8, diag: *Diagnostic)
     var actions: std.ArrayList(usize) = .empty;
     var invariants: std.ArrayList(usize) = .empty;
     for (m.fns, 0..) |f, i| {
-        if (!f.is_pub) continue;
+        if (!f.is_pub or f.owner != null) continue;
         if (std.mem.eql(u8, f.name, "init")) {
             m.init_fn = i;
             continue;
