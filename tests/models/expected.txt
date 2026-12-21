@@ -1,0 +1,19 @@
+# model                 exit status (0 pass, 1 violation)
+arith                   0
+assert_fail             1
+bank_fixed              0
+cast                    1
+counter_constraint      0
+errdefer_bug            0
+errdefer_missing        1
+flap_strong             0
+helpers                 0
+holder                  0
+init_any                0
+job_fair                0
+light                   1
+loops                   0
+lost_update             1
+queue                   0
+rule_panic              1
+wide                    0

@@ -1,0 +1,8 @@
+# example               exit status (0 pass, 1 violation)
+bank                    1
+flap                    1
+job                     1
+lock                    1
+philosophers            0
+tickets                 1
+transfer                1

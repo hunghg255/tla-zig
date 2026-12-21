@@ -118,6 +118,48 @@ fn domainOf(comptime T: type) []const T {
     }
 }
 
+/// How many values tla-zig tries for `T`.
+pub fn domainLen(comptime T: type) usize {
+    return switch (@typeInfo(T)) {
+        .bool => 2,
+        .int => blk: {
+            const r = intRange(T);
+            break :blk @intCast(r.hi - r.lo + 1);
+        },
+        .@"enum" => |e| e.field_names.len,
+        .optional => |o| domainLen(o.child) + 1,
+        .array => |a| std.math.pow(usize, domainLen(a.child), a.len),
+        else => @compileError("tla-zig: no finite set of values for type " ++ @typeName(T) ++
+            "; use bool, an integer type, an enum, an optional or an array of these"),
+    };
+}
+
+/// The `i`th value tla-zig tries for `T`, in the order of `domain(T)`.
+pub fn valueAt(comptime T: type, i: usize) T {
+    switch (@typeInfo(T)) {
+        .bool => return i == 1,
+        .int => return @intCast(intRange(T).lo + @as(i64, @intCast(i))),
+        .@"enum" => |e| {
+            inline for (e.field_names, 0..) |n, k| {
+                if (k == i) return @field(T, n);
+            }
+            unreachable;
+        },
+        .optional => |o| return if (i == 0) null else valueAt(o.child, i - 1),
+        .array => |a| {
+            var r: T = undefined;
+            var rest = i;
+            const d = domainLen(a.child);
+            for (0..a.len) |k| {
+                r[k] = valueAt(a.child, rest % d);
+                rest /= d;
+            }
+            return r;
+        },
+        else => comptime unreachable,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // State encoding: every scalar becomes one i64 slot
 // ---------------------------------------------------------------------------
@@ -294,7 +336,7 @@ pub fn Reflect(comptime M: type) type {
                 const F = @TypeOf(@field(M, d));
                 if (@typeInfo(F).@"fn".is_generic) continue;
                 if (!returnsVoid(F)) continue;
-                for (@typeInfo(F).@"fn".param_types) |P| _ = domain(P.?);
+                for (@typeInfo(F).@"fn".param_types) |P| _ = domainLen(P.?);
                 out = out ++ .{d};
             }
             break :blk out;
@@ -330,7 +372,7 @@ pub fn Reflect(comptime M: type) type {
 
         pub fn comboCount(comptime F: type) usize {
             var n: usize = 1;
-            inline for (@typeInfo(F).@"fn".param_types) |P| n *= domain(P.?).len;
+            inline for (@typeInfo(F).@"fn".param_types) |P| n *= domainLen(P.?);
             return n;
         }
 
@@ -351,9 +393,9 @@ pub fn Reflect(comptime M: type) type {
             var args: std.meta.ArgsTuple(F) = undefined;
             var rest = combo;
             inline for (@typeInfo(F).@"fn".param_types, 0..) |P, i| {
-                const d = domain(P.?);
-                args[i] = d[rest % d.len];
-                rest /= d.len;
+                const d = domainLen(P.?);
+                args[i] = valueAt(P.?, rest % d);
+                rest /= d;
             }
             return args;
         }
@@ -707,7 +749,7 @@ pub fn Checker(comptime M: type) type {
         fn anyCount(self: *Self) usize {
             var n: usize = 1;
             inline for (R.vars) |v| {
-                if (self.isAny(v)) n *= domain(@TypeOf(@field(M, v))).len;
+                if (self.isAny(v)) n *= domainLen(@TypeOf(@field(M, v)));
             }
             return n;
         }
@@ -716,9 +758,10 @@ pub fn Checker(comptime M: type) type {
             var rest = combo;
             inline for (R.vars) |v| {
                 if (self.isAny(v)) {
-                    const d = domain(@TypeOf(@field(M, v)));
-                    @field(M, v) = d[rest % d.len];
-                    rest /= d.len;
+                    const T = @TypeOf(@field(M, v));
+                    const d = domainLen(T);
+                    @field(M, v) = valueAt(T, rest % d);
+                    rest /= d;
                 }
             }
         }
