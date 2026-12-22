@@ -1,0 +1,56 @@
+---
+title: Bản dịch TLA+ hỗ trợ những gì
+summary: Phần của Zig mà tla-zig dịch được sang TLA+ cho engine TLC. Engine native không có giới hạn này.
+---
+
+Engine native chạy mọi code Zig biên dịch được. Bản dịch, dùng bởi `--engine tlc`, `--engine both` và `--emit-tla`, xử lý phần mà model thường dùng. Mọi thứ khác bị từ chối kèm số dòng, ví dụ:
+
+[[code]]
+
+`tla-zig --explain model.zig` cho biết một file có dịch được không.
+
+## Kiểu
+
+- `bool`, số nguyên độ rộng bất kỳ, enum (kể cả có giá trị tường minh), optional, mảng cố định, và struct khai báo trong file, dùng trong trạng thái, tham số và biến cục bộ.
+- Struct trở thành record của TLA+: `x.f`, `x.f = v`, `xs[i].f += 1`, và `.{ .f = 1 }` với giá trị mặc định của trường.
+- Bí danh kiểu như `const Id = u32;`.
+
+## Method
+
+- `x.method()`, `S.function()`, receiver `self: S`, `*const S` và `*S`, `const Self = @This()`, `self.*`.
+- Hàm khai báo bên trong enum, như `self.state.validate()`.
+- Method nhận `*S` chạy trên một bản sao của receiver, được ghi trở lại khi method trả về, kể cả khi trả về error.
+- Con trỏ cục bộ tới một vị trí: `const node = &nodes[i];`.
+
+Bản dịch từ chối method vừa đọc biến của receiver bằng tên, và method nhận `*S` được gọi ở giữa một biểu thức. Hãy gọi nó trong một câu lệnh riêng.
+
+## Luồng điều khiển
+
+- `if` và `else`, kể cả `|v|` trên optional.
+- `switch`, dưới dạng câu lệnh và biểu thức, có khoảng và `else`.
+- `for` trên mảng và khoảng hằng, và `while`, được trải ra tối đa 64 lần.
+- `break`, `continue`, `else` của vòng lặp.
+
+## Biểu thức
+
+- Số học với kiểm tra tràn của Zig, toán tử quay vòng (`+%`) và bão hòa (`+|`).
+- `@as`, `@intCast`, `@truncate`, `@min`, `@max`, `@divTrunc`, `@divFloor`, `@mod`, `@rem`, `@intFromBool`, `@intFromEnum`, `@backingInt`, `@splat`.
+- `orelse`, `.?`, `std.math.maxInt` và `minInt`.
+- Trường struct đặt là `undefined` rồi điền sau.
+
+## Lời gọi và error
+
+- Lời gọi tới hàm trong file, được inline, kể cả hàm thay đổi trạng thái.
+- `try`, `catch`, `return error.X`, `defer`, `errdefer`.
+- `std.debug.assert` (kể cả qua `const assert = std.debug.assert;`), `@panic`, `unreachable`.
+
+## Chưa dịch được
+
+- union và kiểu generic;
+- code ở file khác (dán nó lên trên model để dịch);
+- slice và tham số con trỏ;
+- `catch |err|`, block có nhãn, đệ quy.
+
+## Bản dịch hoạt động thế nào
+
+Thân mỗi hàm được thực thi hình thức (symbolic): mỗi đường đi qua nó trở thành một nhánh `\/` của action TLA+, với các điều kiện dẫn tới đó làm điều kiện của nhánh. Các safety check của Zig trở thành `Assert` mang theo số dòng gốc. Những điều kiện có thể gây lỗi được viết bằng `IF`, vì TLC khám phá cả hai vế của `\/` trong một action còn Zig thì không. Xem [Cách hoạt động](doc:how-it-works).

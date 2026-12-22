@@ -1,6 +1,15 @@
 // Theme switch, copy buttons, the docs menu on small screens, and the
 // "on this page" highlight.
 const root = document.documentElement;
+const words =
+  root.lang === "vi"
+    ? { copied: "Đã chép", select: "Hãy chọn và chép", close: "Đóng mục lục" }
+    : { copied: "Copied", select: "Select and copy", close: "Close menu" };
+
+// Keep the place in the page when switching language: anchors are the same.
+document.querySelector(".lang")?.addEventListener("click", (e) => {
+  e.currentTarget.hash = location.hash;
+});
 
 document.querySelector(".theme")?.addEventListener("click", () => {
   const next = root.dataset.theme === "dark" ? "light" : "dark";
@@ -9,17 +18,18 @@ document.querySelector(".theme")?.addEventListener("click", () => {
 });
 
 for (const button of document.querySelectorAll(".copy")) {
+  const label = button.textContent;
   button.addEventListener("click", async () => {
     const code = button.parentElement.querySelector("code").innerText.replace(/\n$/, "");
     try {
       await navigator.clipboard.writeText(code);
-      button.textContent = "Copied";
+      button.textContent = words.copied;
       button.dataset.done = "";
     } catch {
-      button.textContent = "Select and copy";
+      button.textContent = words.select;
     }
     setTimeout(() => {
-      button.textContent = "Copy";
+      button.textContent = label;
       delete button.dataset.done;
     }, 1600);
   });
@@ -27,10 +37,11 @@ for (const button of document.querySelectorAll(".copy")) {
 
 const toggle = document.querySelector(".side-toggle");
 const side = document.querySelector(".side");
+const menuLabel = toggle?.textContent;
 toggle?.addEventListener("click", () => {
   const open = side.classList.toggle("open");
   toggle.setAttribute("aria-expanded", String(open));
-  toggle.textContent = open ? "Close menu" : "Menu";
+  toggle.textContent = open ? words.close : menuLabel;
 });
 
 const tocLinks = [...document.querySelectorAll(".toc a")];

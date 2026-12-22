@@ -1,0 +1,60 @@
+<main id="main">
+<section class="hero">
+  <div class="hero-text">
+    <h1>Tìm những lỗi mà test Zig bỏ sót.</h1>
+    <p class="hero-lede">Một test chỉ kiểm tra đúng thứ tự gọi hàm mà bạn nghĩ ra. tla-zig kiểm tra tất cả: mọi đầu vào, mọi thứ tự, mọi cách hai worker xen kẽ nhau. Khi một rule có thể vỡ hoặc code có thể panic, nó chỉ ra chuỗi lời gọi ngắn nhất dẫn tới đó.</p>
+    <div class="install">
+      <!-- use:install -->
+    </div>
+    <p class="hero-links"><a class="button" href="../playground/">Chạy thử trên trình duyệt</a> <a class="button quiet" href="docs/quickstart/">Viết model đầu tiên</a></p>
+  </div>
+
+  <div class="hero-demo" aria-label="Ví dụ: hai người mua tranh nhau chiếc vé cuối">
+    <!-- use:demo -->
+    <p class="demo-note">Cả hai người mua đều thấy còn một vé. Trong Zig, bán vé đó hai lần là crash: <code>tickets -= 1</code> làm tràn <code>u8</code>. tla-zig tìm ra chuỗi này trong 16 trạng thái, chỉ mất một phần nhỏ của giây.</p>
+  </div>
+</section>
+
+<section class="band how">
+  <h2>Cách hoạt động</h2>
+  <ol class="steps">
+    <li><h3>Viết model</h3><p>Một file Zig bình thường. Các <code>pub var</code> là trạng thái, các <code>pub fn</code> trả về <code>void</code> là action, các <code>pub fn ...() bool</code> là rule. Model có thể import code thật của bạn.</p></li>
+    <li><h3>Chạy tla-zig</h3><p>Từ mỗi trạng thái tới được, nó gọi mọi action với mọi giá trị tham số, duyệt theo chiều rộng, và kiểm tra mọi rule ở mọi trạng thái.</p></li>
+    <li><h3>Nhận các bước</h3><p>Rule vỡ hoặc panic đầu tiên đi kèm chuỗi lời gọi ngắn nhất gây ra nó, và dòng code nơi safety check của Zig báo lỗi.</p></li>
+  </ol>
+</section>
+
+<section class="band engines">
+  <h2>Chạy Zig thật, TLA+, hoặc cả hai</h2>
+  <p class="band-lede">Engine native chạy nguyên code của bạn, nên các kiểm tra của chính Zig (tràn số, vượt chỉ số, <code>unreachable</code>, <code>.?</code> trên null) được phát hiện đúng như trong bản build Debug. Engine TLC dịch cùng file đó sang TLA+ rồi chạy bộ kiểm tra chính thức. Với <code>--engine both</code>, hai engine phải khớp nhau về kết luận, số trạng thái và độ dài phản ví dụ.</p>
+  <!-- use:both -->
+</section>
+
+<section class="band bugs">
+  <h2>Lỗi tìm thấy trong code thật</h2>
+  <p class="band-lede">Các file lấy từ <a href="https://github.com/TheAlgorithms/Zig" rel="noopener">TheAlgorithms/Zig</a>, kiểm tra nguyên bản không sửa. Harness chỉ để mạng làm những gì mạng vẫn làm: giao tin nhắn muộn, hoặc giao hai lần.</p>
+  <ul class="bug-list">
+    <li><h3>Phiếu đến muộn làm coordinator crash</h3><p>Two-phase commit. Một phiếu đến sau khi coordinator đã hết giờ và abort sẽ vi phạm <code>assert(self.state == .preparing)</code>.</p><p class="steps-n">4 bước</p></li>
+    <li><h3>Phiếu thiếu bị đếm hai lần</h3><p>Two-phase commit. <code>.no_response</code> được đếm nhưng ô phiếu vẫn để trống, nên phiếu thứ hai đẩy tổng vượt quá số participant.</p><p class="steps-n">5 bước</p></li>
+    <li><h3>Trả lời đến muộn làm leader mới crash</h3><p>Raft. Một phiếu trả lời tới node vừa thắng cử sẽ vi phạm <code>assert(self.state == .candidate)</code>.</p><p class="steps-n">3 bước</p></li>
+    <li><h3>Hai leader trong cùng một term</h3><p>Raft, năm node. <code>receiveVote</code> không nhớ ai đã bầu, nên một trả lời bị lặp được tính hai lần và tính an toàn của bầu cử bị phá vỡ.</p><p class="steps-n">6 bước</p></li>
+  </ul>
+  <p><a href="docs/bugs-found/">Từng lỗi được tìm ra thế nào</a></p>
+</section>
+
+<section class="band bench">
+  <h2>Đủ nhanh để chạy ở mỗi commit</h2>
+  <p class="band-lede">Bài toán năm triết gia ăn tối: 227.050 trạng thái khác nhau, 864.331 trạng thái được sinh ra. Cả hai engine báo đúng các con số này. Thời gian thực tế, gồm cả khởi động, một worker.</p>
+  <dl class="bars">
+    <div style="--v:11.0"><dt>TLC 2.19 trên bản dịch</dt><dd>11,0 s</dd></div>
+    <div style="--v:2.6"><dt>tla-zig native, Debug</dt><dd>2,6 s</dd></div>
+    <div style="--v:0.16"><dt>tla-zig native, <code>--release</code></dt><dd>0,16 s</dd></div>
+  </dl>
+</section>
+
+<section class="band agent">
+  <h2>Giao cho coding agent</h2>
+  <p class="band-lede">Dán đoạn này vào Claude Code, Cursor hoặc bất kỳ agent nào chạy được lệnh.</p>
+  <!-- use:prompt -->
+</section>
+</main>

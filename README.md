@@ -2,7 +2,7 @@
 
 **Find the bugs your Zig tests miss.**
 
-Docs: https://hunghg255.github.io/tla-zig/
+Docs: https://hunghg255.github.io/tla-zig/ ([Tiếng Việt](https://hunghg255.github.io/tla-zig/vi/))
 
 Try it in your browser: https://hunghg255.github.io/tla-zig/playground/
 

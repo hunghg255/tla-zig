@@ -284,21 +284,34 @@ export function renderStatechart(root, { graph, vars, path = [], pathLabels = []
     },
     { passive: false },
   );
-  let drag = null;
+  // One pointer pans. Two fingers zoom around the point between them, and
+  // pan as that point moves.
+  const pointers = new Map();
+  const grip = () => {
+    const [a, b = a] = [...pointers.values()];
+    return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, spread: Math.hypot(a.x - b.x, a.y - b.y) };
+  };
   svg.addEventListener("pointerdown", (e) => {
-    drag = { x: e.clientX - tx, y: e.clientY - ty };
+    if (pointers.size === 2) return;
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     svg.setPointerCapture(e.pointerId);
     svg.classList.add("dragging");
   });
   svg.addEventListener("pointermove", (e) => {
-    if (!drag) return;
-    tx = e.clientX - drag.x;
-    ty = e.clientY - drag.y;
-    apply();
+    if (!pointers.has(e.pointerId)) return;
+    const before = grip();
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    const now = grip();
+    tx += now.x - before.x;
+    ty += now.y - before.y;
+    if (before.spread > 0 && now.spread > 0) {
+      const r = svg.getBoundingClientRect();
+      zoomAt(now.spread / before.spread, now.x - r.left, now.y - r.top);
+    } else apply();
   });
-  const end = () => {
-    drag = null;
-    svg.classList.remove("dragging");
+  const end = (e) => {
+    pointers.delete(e.pointerId);
+    if (pointers.size === 0) svg.classList.remove("dragging");
   };
   svg.addEventListener("pointerup", end);
   svg.addEventListener("pointercancel", end);

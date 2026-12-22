@@ -2,14 +2,22 @@
 // docs/, and llms.txt. No framework: markdown goes through `marked`, code is
 // highlighted here, and every link is relative so the site works under any
 // path (GitHub Pages serves it at /tla-zig/).
+//
+// The site is in English at / and in Vietnamese at /vi/. The Vietnamese pages
+// in docs/vi/ hold only the prose: `[[code]]` on its own line takes the next
+// code block of the English page, and headings take the English anchors, so
+// examples and links can't drift apart. The build fails when a translation
+// has a different number of code blocks or headings.
 import { Marked } from "marked";
 import fs from "node:fs";
 import path from "node:path";
 import { esc, highlight } from "./assets/highlight.js";
+import { ui } from "./ui.mjs";
 
 const root = path.dirname(new URL(import.meta.url).pathname);
 const out = path.join(root, "dist");
 const repo = "https://github.com/hunghg255/tla-zig";
+const site = "https://hunghg255.github.io/tla-zig/";
 
 const groups = [
   { title: "Start here", slugs: ["introduction", "installation", "quickstart"] },
@@ -23,8 +31,6 @@ const groups = [
 ];
 const slugs = groups.flatMap((g) => g.slugs);
 
-// ---------------------------------------------------------------- highlight
-
 // ---------------------------------------------------------------- markdown
 
 const slugify = (s) =>
@@ -35,16 +41,21 @@ const slugify = (s) =>
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-|-$/g, "");
 
-function render(md, prefix) {
+// `prefix` leads to the home page of the page's language, `base` to the root
+// of the site. `ids` are the heading anchors to use, in order.
+function render(md, { prefix, base, lang: locale, ids }) {
+  const t = ui[locale];
   const headings = [];
+  const allIds = [];
   const renderer = {
     code({ text, lang }) {
-      const label = lang === "zig" ? "Zig" : lang === "shell" ? "Shell" : lang === "tla" ? "TLA+" : "Output";
-      return `<figure class="code" data-lang="${label}"><button class="copy" type="button" aria-label="Copy code">Copy</button><pre><code>${highlight(text, lang)}</code></pre></figure>\n`;
+      const label = lang === "zig" ? "Zig" : lang === "shell" ? "Shell" : lang === "tla" ? "TLA+" : t.output;
+      return `<figure class="code" data-lang="${label}"><button class="copy" type="button" aria-label="${t.copyCode}">${t.copy}</button><pre><code>${highlight(text, lang)}</code></pre></figure>\n`;
     },
     heading({ tokens, depth }) {
       const inner = this.parser.parseInline(tokens);
-      const id = slugify(inner);
+      const id = ids ? ids[allIds.length] : slugify(inner);
+      allIds.push(id);
       if (depth === 2) headings.push({ id, text: inner });
       return `<h${depth} id="${id}"><a class="anchor" href="#${id}">${inner}</a></h${depth}>\n`;
     },
@@ -56,6 +67,9 @@ function render(md, prefix) {
         const [slug, hash] = h.slice(4).split("#");
         if (!slugs.includes(slug)) throw new Error(`unknown doc link ${h}`);
         h = `${prefix}docs/${slug}/` + (hash ? `#${hash}` : "");
+      } else if (h.startsWith("site:")) {
+        // `site:path` links to a page that has no translation.
+        h = base + h.slice(5);
       } else if (h.startsWith("repo:")) {
         // `repo:path` links to a file (or, ending in `/`, a folder) on GitHub.
         const p = h.slice(5);
@@ -73,76 +87,127 @@ function render(md, prefix) {
     },
   };
   const m = new Marked({ renderer, gfm: true });
-  return { html: m.parse(md), headings };
+  const html = m.parse(md);
+  if (ids && ids.length !== allIds.length) throw new Error(`the translation has ${allIds.length} headings, the English page ${ids.length}`);
+  return { html, headings, ids: allIds };
 }
 
-function readDoc(slug) {
-  const src = fs.readFileSync(path.join(root, "docs", `${slug}.md`), "utf8");
+const codeBlock = /^```[\s\S]*?^```$/gm;
+
+function readDoc(slug, lang) {
+  const file = lang === "en" ? `${slug}.md` : `${lang}/${slug}.md`;
+  const src = fs.readFileSync(path.join(root, "docs", file), "utf8");
   const fm = src.match(/^---\n([\s\S]*?)\n---\n/);
-  if (!fm) throw new Error(`${slug}.md needs front matter`);
+  if (!fm) throw new Error(`${file} needs front matter`);
   const meta = Object.fromEntries(
     fm[1].split("\n").map((l) => {
       const i = l.indexOf(":");
       return [l.slice(0, i).trim(), l.slice(i + 1).trim()];
     }),
   );
-  return { slug, ...meta, body: src.slice(fm[0].length) };
+  return { slug, file, ...meta, body: src.slice(fm[0].length) };
+}
+
+// The Markdown copies are read on their own, so their links are full URLs.
+const absoluteLinks = (md, dir) =>
+  md
+    .replace(/\]\(doc:([\w-]+)(#[\w-]+)?\)/g, (_, slug, hash = "") => `](${site}${dir}docs/${slug}/${hash})`)
+    .replaceAll("](site:", `](${site}`)
+    .replace(/\]\(repo:([^)]*)\)/g, (_, p) => `](${repo}/${p.endsWith("/") ? "tree" : "blob"}/HEAD/${p})`);
+
+// Fills the `[[code]]` lines of a translation with the English code blocks.
+function fillCode(doc, english) {
+  const blocks = english.body.match(codeBlock) ?? [];
+  let i = 0;
+  const body = doc.body.replace(/^\[\[code\]\]$/gm, () => blocks[i++]);
+  if (i !== blocks.length) throw new Error(`docs/${doc.file} has ${i} [[code]] lines, the English page ${blocks.length} code blocks`);
+  return { ...doc, body };
 }
 
 // ---------------------------------------------------------------- layout
 
 const themeScript = `<script>document.documentElement.dataset.theme=localStorage.getItem("tla-zig-theme")||(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")</script>`;
 
-function head({ title, summary, prefix }) {
+// `here` is the page's path within its language, or undefined when it has
+// only an English version.
+function head({ title, summary, base, lang = "en", here }) {
+  const sans = lang === "vi" ? "Be+Vietnam+Pro:ital,wght@0,400;0,600;0,700;1,400" : "Atkinson+Hyperlegible+Next:ital,wght@0,400;0,600;0,750;1,400";
+  const alternates =
+    here === undefined
+      ? ""
+      : `
+<link rel="alternate" hreflang="en" href="${site}${here}">
+<link rel="alternate" hreflang="vi" href="${site}vi/${here}">
+<link rel="alternate" hreflang="x-default" href="${site}${here}">`;
   return `<!doctype html>
-<html lang="en">
+<html lang="${lang}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${esc(title)}</title>
 <meta name="description" content="${esc(summary)}">
 <meta property="og:title" content="${esc(title)}">
-<meta property="og:description" content="${esc(summary)}">
-<link rel="icon" href="${prefix}assets/favicon.svg" type="image/svg+xml">
+<meta property="og:description" content="${esc(summary)}">${alternates}
+<link rel="icon" href="${base}assets/favicon.svg" type="image/svg+xml">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible+Mono:wght@400;600&family=Atkinson+Hyperlegible+Next:ital,wght@0,400;0,600;0,750;1,400&display=swap">
-<link rel="stylesheet" href="${prefix}assets/site.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible+Mono:wght@400;600&family=${sans}&display=swap">
+<link rel="stylesheet" href="${base}assets/site.css">
 ${themeScript}
 </head>`;
 }
 
 const logo = (prefix) =>
-  `<a class="brand" href="${prefix}"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M4 7h18L10 25h18" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linejoin="round"/><circle cx="4" cy="7" r="3" class="dot"/><circle cx="16" cy="16" r="3" class="dot"/><circle cx="28" cy="25" r="3" class="dot dot-bad"/></svg><span>tla-zig</span></a>`;
+  `<a class="brand" href="${prefix || "./"}"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M4 7h18L10 25h18" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linejoin="round"/><circle cx="4" cy="7" r="3" class="dot"/><circle cx="16" cy="16" r="3" class="dot"/><circle cx="28" cy="25" r="3" class="dot dot-bad"/></svg><span>tla-zig</span></a>`;
 
-function topbar(prefix, current) {
+function topbar({ prefix, base, lang = "en", here }, current) {
+  const t = ui[lang];
+  const mark = (name) => (current === name ? ' aria-current="page"' : "");
+  // The same page in the other language.
+  const other = lang === "en" ? "vi" : "en";
+  const swap =
+    here === undefined
+      ? ""
+      : `<a class="lang" href="${base}${other === "vi" ? "vi/" : ""}${here}" hreflang="${other}" lang="${other}" title="${ui[other].name}"><span aria-hidden="true">${other.toUpperCase()}</span><span class="sr">${ui[other].name}</span></a>`;
   return `<header class="top">
   ${logo(prefix)}
-  <nav class="top-nav" aria-label="Site">
-    <a href="${prefix}docs/"${current === "docs" ? ' aria-current="page"' : ""}>Docs</a>
-    <a href="${prefix}playground/"${current === "playground" ? ' aria-current="page"' : ""}>Playground</a>
-    <a href="${prefix}docs/bugs-found/"${current === "bugs" ? ' aria-current="page"' : ""}>Bugs found</a>
-    <a href="${prefix}llms.txt">llms.txt</a>
-    <a href="${repo}" rel="noopener">GitHub</a>
-    <button class="theme" type="button" aria-label="Switch between light and dark"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 1 0 9 9 7 7 0 0 1-9-9z" fill="currentColor"/></svg></button>
+  <nav class="top-nav" aria-label="${t.siteNav}">
+    <a href="${prefix}docs/"${mark("docs")}>${t.docs}</a>
+    <a href="${base}playground/"${mark("playground")}>Playground</a>
+    <a class="nav-bugs" href="${prefix}docs/bugs-found/"${mark("bugs")}>${t.bugsFound}</a>
+    <a class="nav-llms" href="${base}llms.txt">llms.txt</a>
+    <a class="nav-github" href="${repo}" rel="noopener">GitHub</a>
+    ${swap}
+    <button class="theme" type="button" aria-label="${t.theme}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 1 0 9 9 7 7 0 0 1-9-9z" fill="currentColor"/></svg></button>
   </nav>
 </header>`;
 }
 
-const footer = (prefix) => `<footer class="foot">
-  <p>tla-zig is MIT licensed. It is the Zig counterpart of <a href="https://github.com/aidenybai/tla-ts" rel="noopener">TLA-ts</a> and <a href="https://github.com/theexperiencecompany/tla-py" rel="noopener">tla-py</a>, built on <a href="https://lamport.azurewebsites.net/tla/tla.html" rel="noopener">TLA+</a>.</p>
-  <p class="foot-links"><a href="${repo}" rel="noopener">Source on GitHub</a> <a href="${prefix}llms.txt">llms.txt for coding agents</a></p>
+const footer = ({ base, lang = "en" }) => `<footer class="foot">
+  <p>${ui[lang].footer}</p>
+  <p class="foot-links"><a href="${repo}" rel="noopener">${ui[lang].source}</a> <a href="${base}llms.txt">${ui[lang].llms}</a></p>
 </footer>
-<script src="${prefix}assets/site.js"></script>`;
+<script src="${base}assets/site.js"></script>`;
 
-function docPage(doc, i, docs) {
+// Writes one docs page and returns its heading anchors.
+function docPage(doc, i, docs, lang, ids) {
+  const t = ui[lang];
   const isIndex = i === 0;
+  const dir = lang === "en" ? "" : `${lang}/`;
   const prefix = "../../";
-  const { html, headings } = render(doc.body, prefix);
+  const base = lang === "en" ? prefix : `../${prefix}`;
+  const at = { prefix, base, lang, here: `docs/${doc.slug}/` };
+  let rendered;
+  try {
+    rendered = render(doc.body, { ...at, ids });
+  } catch (err) {
+    throw new Error(`docs/${doc.file}: ${err.message}`);
+  }
+  const { html, headings } = rendered;
   const nav = groups
     .map(
       (g) =>
-        `<div class="side-group"><p>${g.title}</p><ul>` +
+        `<div class="side-group"><p>${t.groups[g.title] ?? g.title}</p><ul>` +
         g.slugs
           .map((s) => {
             const d = docs.find((x) => x.slug === s);
@@ -154,36 +219,37 @@ function docPage(doc, i, docs) {
     .join("");
   const prev = docs[i - 1];
   const next = docs[i + 1];
-  const pager = `<nav class="pager" aria-label="Previous and next page">${
-    prev ? `<a class="prev" href="${prefix}docs/${prev.slug}/"><small>Previous</small>${esc(prev.title)}</a>` : "<span></span>"
-  }${next ? `<a class="next" href="${prefix}docs/${next.slug}/"><small>Next</small>${esc(next.title)}</a>` : "<span></span>"}</nav>`;
+  const pager = `<nav class="pager" aria-label="${t.pager}">${
+    prev ? `<a class="prev" href="${prefix}docs/${prev.slug}/"><small>${t.previous}</small>${esc(prev.title)}</a>` : "<span></span>"
+  }${next ? `<a class="next" href="${prefix}docs/${next.slug}/"><small>${t.next}</small>${esc(next.title)}</a>` : "<span></span>"}</nav>`;
   const toc =
     headings.length > 1
-      ? `<aside class="toc" aria-label="On this page"><p>On this page</p><ul>${headings.map((h) => `<li><a href="#${h.id}">${h.text}</a></li>`).join("")}</ul></aside>`
+      ? `<aside class="toc" aria-label="${t.onThisPage}"><p>${t.onThisPage}</p><ul>${headings.map((h) => `<li><a href="#${h.id}">${h.text}</a></li>`).join("")}</ul></aside>`
       : "";
-  const page = `${head({ title: `${doc.title} | tla-zig docs`, summary: doc.summary, prefix })}
+  const page = `${head({ title: `${doc.title} | ${t.docsTitle}`, summary: doc.summary, ...at })}
 <body class="docs">
-<a class="skip" href="#main">Skip to content</a>
-${topbar(prefix, doc.slug === "bugs-found" ? "bugs" : "docs")}
+<a class="skip" href="#main">${t.skip}</a>
+${topbar(at, doc.slug === "bugs-found" ? "bugs" : "docs")}
 <div class="docs-shell">
-  <button class="side-toggle" type="button" aria-expanded="false" aria-controls="side">Menu</button>
-  <nav class="side" id="side" aria-label="Docs">${nav}</nav>
+  <button class="side-toggle" type="button" aria-expanded="false" aria-controls="side">${t.menu}</button>
+  <nav class="side" id="side" aria-label="${t.docs}">${nav}</nav>
   <main id="main" class="article">
     <h1>${esc(doc.title)}</h1>
     <p class="lede">${esc(doc.summary)}</p>
     ${html}
-    <p class="edit"><a href="${repo}/blob/HEAD/site/docs/${doc.slug}.md" rel="noopener">Edit this page on GitHub</a> <a href="${prefix}docs/${doc.slug}.md">Markdown</a></p>
+    <p class="edit"><a href="${repo}/blob/HEAD/site/docs/${doc.file}" rel="noopener">${t.edit}</a> <a href="${prefix}docs/${doc.slug}.md">Markdown</a></p>
     ${pager}
   </main>
   ${toc}
 </div>
-${footer(prefix)}
+${footer(at)}
 </body>
 </html>
 `;
-  write(`docs/${doc.slug}/index.html`, page);
-  write(`docs/${doc.slug}.md`, `# ${doc.title}\n\n${doc.summary}\n\n${doc.body}`);
-  if (isIndex) write("docs/index.html", page.replaceAll('href="../../', 'href="../').replaceAll('src="../../', 'src="../'));
+  write(`${dir}docs/${doc.slug}/index.html`, page);
+  write(`${dir}docs/${doc.slug}.md`, `# ${doc.title}\n\n${doc.summary}\n\n${absoluteLinks(doc.body, dir)}`);
+  if (isIndex) write(`${dir}docs/index.html`, page.replaceAll('href="../../', 'href="../').replaceAll('src="../../', 'src="../'));
+  return rendered.ids;
 }
 
 function write(rel, content) {
@@ -195,25 +261,38 @@ function write(rel, content) {
 // ---------------------------------------------------------------- build
 
 fs.rmSync(out, { recursive: true, force: true });
-const docs = slugs.map(readDoc);
-docs.forEach((d, i) => docPage(d, i, docs));
+const docs = slugs.map((s) => readDoc(s, "en"));
+const docsVi = slugs.map((s, i) => fillCode(readDoc(s, "vi"), docs[i]));
+const anchors = docs.map((d, i) => docPage(d, i, docs, "en"));
+docsVi.forEach((d, i) => docPage(d, i, docsVi, "vi", anchors[i]));
 
-const home = fs.readFileSync(path.join(root, "home.html"), "utf8");
-const homeBody = home.replace(/<!-- code:(\w+) -->([\s\S]*?)<!-- \/code -->/g, (_, lang, code) =>
-  highlight(code.replace(/^\n/, "").replace(/\n$/, ""), lang),
-);
-write(
-  "index.html",
-  `${head({ title: "tla-zig: find the bugs your Zig tests miss", summary: "Formal verification for Zig. tla-zig checks every order of calls to your code, with every value, and shows the shortest list of calls that breaks a rule or makes it panic.", prefix: "" })}
+// The home pages. `<!-- shared:x -->` parts of the English page (code, the
+// example trace) are reused by `<!-- use:x -->` in the Vietnamese one.
+const homeEn = fs.readFileSync(path.join(root, "home.html"), "utf8");
+const shared = Object.fromEntries([...homeEn.matchAll(/<!-- shared:(\w+) -->([\s\S]*?)<!-- \/shared -->/g)].map((m) => [m[1], m[2]]));
+const homeVi = fs.readFileSync(path.join(root, "home.vi.html"), "utf8").replace(/<!-- use:(\w+) -->/g, (_, name) => {
+  if (!(name in shared)) throw new Error(`home.vi.html uses an unknown part ${name}`);
+  return shared[name].replaceAll(">Copy</button>", `>${ui.vi.copy}</button>`).replaceAll('data-lang="Output"', `data-lang="${ui.vi.output}"`);
+});
+for (const [lang, source] of [["en", homeEn], ["vi", homeVi]]) {
+  const t = ui[lang];
+  const at = { prefix: "", base: lang === "en" ? "" : "../", lang, here: "" };
+  const body = source.replace(/<!-- code:(\w+) -->([\s\S]*?)<!-- \/code -->/g, (_, codeLang, code) =>
+    highlight(code.replace(/^\n/, "").replace(/\n$/, ""), codeLang),
+  );
+  write(
+    `${lang === "en" ? "" : `${lang}/`}index.html`,
+    `${head({ title: t.homeTitle, summary: t.homeSummary, ...at })}
 <body class="home">
-<a class="skip" href="#main">Skip to content</a>
-${topbar("", "home")}
-${homeBody}
-${footer("")}
+<a class="skip" href="#main">${t.skip}</a>
+${topbar(at, "home")}
+${body}
+${footer(at)}
 </body>
 </html>
 `,
-);
+  );
+}
 
 for (const f of fs.readdirSync(path.join(root, "assets"))) {
   fs.mkdirSync(path.join(out, "assets"), { recursive: true });
@@ -222,11 +301,11 @@ for (const f of fs.readdirSync(path.join(root, "assets"))) {
 fs.copyFileSync(path.join(root, "..", "docs", "llms.txt"), path.join(out, "llms.txt"));
 write(
   "404.html",
-  `${head({ title: "Page not found | tla-zig", summary: "This page does not exist.", prefix: "/tla-zig/" })}
+  `${head({ title: "Page not found | tla-zig", summary: "This page does not exist.", base: "/tla-zig/" })}
 <body class="home">
-${topbar("/tla-zig/", "")}
+${topbar({ prefix: "/tla-zig/", base: "/tla-zig/" }, "")}
 <main id="main" class="missing"><h1>No page here</h1><p>The address may have changed. Start from the <a href="/tla-zig/docs/">docs</a> or the <a href="/tla-zig/">home page</a>.</p></main>
-${footer("/tla-zig/")}
+${footer({ base: "/tla-zig/" })}
 </body>
 </html>
 `,
@@ -253,10 +332,10 @@ for (const f of ["app.js", "checker.js", "statechart.js", "translate.js", "worke
 }
 write(
   "playground/index.html",
-  `${head({ title: "Playground | tla-zig", summary: "Write a Zig model and check every order of calls to it, in your browser.", prefix: "../" })}
+  `${head({ title: "Playground | tla-zig", summary: "Write a Zig model and check every order of calls to it, in your browser.", base: "../" })}
 <body class="playground">
 <a class="skip" href="#main">Skip to content</a>
-${topbar("../", "playground")}
+${topbar({ prefix: "../", base: "../" }, "playground")}
 ${fs.readFileSync(path.join(root, "playground.html"), "utf8")}
 <script type="application/json" id="examples">${JSON.stringify(examples).replace(/</g, "\\u003c")}</script>
 <script src="../assets/site.js"></script>
@@ -267,4 +346,4 @@ ${fs.readFileSync(path.join(root, "playground.html"), "utf8")}
 );
 
 fs.writeFileSync(path.join(out, ".nojekyll"), "");
-console.log(`Built ${docs.length} docs pages into ${path.relative(process.cwd(), out) || "."}`);
+console.log(`Built ${docs.length} docs pages in 2 languages into ${path.relative(process.cwd(), out) || "."}`);

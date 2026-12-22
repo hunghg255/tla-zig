@@ -3,7 +3,7 @@ title: Quickstart
 summary: Write a model of a race for the last ticket, run tla-zig, and read the run that breaks it.
 ---
 
-You can follow along in the [playground](../../playground/#example=tickets), which runs in your browser.
+You can follow along in the [playground](site:playground/#example=tickets), which runs in your browser.
 
 ## 1. Write the model
 

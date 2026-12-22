@@ -4,17 +4,17 @@
     <h1>Find the bugs your Zig tests miss.</h1>
     <p class="hero-lede">A test checks the one order of calls you thought of. tla-zig checks all of them: every input, every order, every interleaving of two workers. When a rule can break or your code can panic, it shows you the shortest list of calls that does it.</p>
     <div class="install">
-      <figure class="code" data-lang="Shell"><button class="copy" type="button" aria-label="Copy code">Copy</button><pre><code><!-- code:shell -->
+      <!-- shared:install --><figure class="code" data-lang="Shell"><button class="copy" type="button" aria-label="Copy code">Copy</button><pre><code><!-- code:shell -->
 git clone https://github.com/hunghg255/tla-zig
 cd tla-zig && zig build -Doptimize=ReleaseSafe
 ./zig-out/bin/tla-zig examples/tickets.zig
-<!-- /code --></code></pre></figure>
+<!-- /code --></code></pre></figure><!-- /shared -->
     </div>
     <p class="hero-links"><a class="button" href="playground/">Try it in your browser</a> <a class="button quiet" href="docs/quickstart/">Write your first model</a></p>
   </div>
 
   <div class="hero-demo" aria-label="Example: two buyers race for the last ticket">
-    <figure class="code demo-code" data-lang="tickets.zig"><pre><code><!-- code:zig -->
+    <!-- shared:demo --><figure class="code demo-code" data-lang="tickets.zig"><pre><code><!-- code:zig -->
 pub var tickets: u8 = 1;
 pub var sold: u8 = 0;
 pub var step: [2]Step = @splat(.check);
@@ -42,7 +42,7 @@ pub fn buyer(b: u1) void {
       <li style="--i:4"><span class="call">buyer(0)</span><span class="vals"><b>tickets</b> <mark>0</mark> <b>sold</b> <mark>1</mark> <b>step</b> <mark>done</mark>, pay</span></li>
       <li style="--i:5"><span class="call">buyer(1)</span><span class="vals"><b>tickets</b> 0 <b>sold</b> 1 <b>step</b> done, <mark>take</mark></span></li>
       <li style="--i:6" class="bad"><span class="call">buyer(1)</span><span class="vals">panics: integer overflow at <code>tickets -= 1</code>, tickets.zig:23</span></li>
-    </ol>
+    </ol><!-- /shared -->
     <p class="demo-note">Both buyers saw one ticket left. In Zig, selling it twice is a crash: <code>tickets -= 1</code> overflows a <code>u8</code>. tla-zig found this run among 16 states in a fraction of a second.</p>
   </div>
 </section>
@@ -59,7 +59,7 @@ pub fn buyer(b: u1) void {
 <section class="band engines">
   <h2>Your real Zig, or TLA+, or both</h2>
   <p class="band-lede">The native engine runs your code as it is, so Zig's own checks (overflow, bounds, <code>unreachable</code>, <code>.?</code> on null) are found exactly as they happen in a Debug build. The TLC engine translates the same file to TLA+ and runs the official model checker. With <code>--engine both</code>, the two must agree on the verdict, the number of states and the length of the counterexample.</p>
-  <figure class="code" data-lang="Output"><pre><code><!-- code:text -->
+  <!-- shared:both --><figure class="code" data-lang="Output"><pre><code><!-- code:text -->
 $ tla-zig --engine both examples/bank.zig
 Error: withdraw(3) panicked: integer overflow
 State 1: <Initial predicate>
@@ -71,7 +71,7 @@ TLC on the TLA+ translation:
 Error: The first argument of Assert evaluated to FALSE; the second argument was:
 "integer overflow (bank.zig:7)"
 Both engines agree: the code panics, after 2 states.
-<!-- /code --></code></pre></figure>
+<!-- /code --></code></pre></figure><!-- /shared -->
 </section>
 
 <section class="band bugs">
@@ -99,6 +99,6 @@ Both engines agree: the code panics, after 2 states.
 <section class="band agent">
   <h2>Hand it to your coding agent</h2>
   <p class="band-lede">Paste this into Claude Code, Cursor or any agent that can run commands.</p>
-  <figure class="code prompt" data-lang="Prompt"><button class="copy" type="button" aria-label="Copy prompt">Copy</button><pre><code>Read https://hunghg255.github.io/tla-zig/llms.txt, then use tla-zig to formally verify the Zig code in this project. Show me each violation with the steps that cause it, and ask before you change any code.</code></pre></figure>
+  <!-- shared:prompt --><figure class="code prompt" data-lang="Prompt"><button class="copy" type="button" aria-label="Copy prompt">Copy</button><pre><code>Read https://hunghg255.github.io/tla-zig/llms.txt, then use tla-zig to formally verify the Zig code in this project. Show me each violation with the steps that cause it, and ask before you change any code.</code></pre></figure><!-- /shared -->
 </section>
 </main>
