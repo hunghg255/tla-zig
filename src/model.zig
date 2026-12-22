@@ -60,6 +60,8 @@ pub const Struct = struct {
     ok: bool,
     /// Names declared `const Self = @This();` inside the struct.
     self_names: []const []const u8 = &.{},
+    /// When not `ok`: why, for the error message.
+    why: []const u8 = "",
 
     pub const Field = struct {
         name: []const u8,
@@ -102,6 +104,8 @@ pub const Function = struct {
     node: Ast.Node.Index,
     /// For a method: the struct it is declared in.
     owner: ?usize = null,
+    /// For a function declared inside an enum: that enum.
+    enum_owner: ?usize = null,
     /// A method whose first parameter is `*S`: calls change the receiver.
     self_ptr: bool = false,
 };
@@ -137,7 +141,12 @@ pub const Model = struct {
     init_fn: ?usize,
 
     pub fn findFn(m: *const Model, name: []const u8) ?usize {
-        for (m.fns, 0..) |f, i| if (f.owner == null and std.mem.eql(u8, f.name, name)) return i;
+        for (m.fns, 0..) |f, i| if (f.owner == null and f.enum_owner == null and std.mem.eql(u8, f.name, name)) return i;
+        return null;
+    }
+
+    pub fn findEnumMethod(m: *const Model, owner: usize, name: []const u8) ?usize {
+        for (m.fns, 0..) |f, i| if (f.enum_owner == owner and std.mem.eql(u8, f.name, name)) return i;
         return null;
     }
 
@@ -199,6 +208,7 @@ const Reader = struct {
     consts: std.ArrayList(Const) = .empty,
     /// Inside a struct's methods: that struct, so `Self` and `@This()` name it.
     this: ?usize = null,
+    alias_depth: u8 = 0,
 
     fn fail(r: *Reader, node: Ast.Node.Index, comptime fmt: []const u8, args: anytype) Error {
         r.diag.line = r.tree.tokenLocation(0, r.tree.firstToken(node)).line + 1;
@@ -254,8 +264,16 @@ const Reader = struct {
                 }
                 for (r.enums.items, 0..) |e, i| if (std.mem.eql(u8, e.name, name)) return .{ .enum_type = i };
                 if (r.this) |x| for (r.structs.items[x].self_names) |sn| if (std.mem.eql(u8, sn, name)) return .{ .struct_type = x };
+                // `const Id = u32;`: a name for a type.
+                for (r.consts.items) |c| if (std.mem.eql(u8, c.name, name)) {
+                    if (r.alias_depth < 8) {
+                        r.alias_depth += 1;
+                        defer r.alias_depth -= 1;
+                        return r.resolveType(c.node);
+                    }
+                };
                 for (r.structs.items, 0..) |x, i| if (std.mem.eql(u8, x.name, name)) {
-                    if (!x.ok) return r.fail(node, "tla-zig can't translate struct `{s}`: a field has a type it doesn't know", .{name});
+                    if (!x.ok) return r.fail(node, "tla-zig can't translate struct `{s}`: {s}", .{ name, x.why });
                     return .{ .struct_type = i };
                 };
                 return r.fail(node, "tla-zig can't check values of type `{s}`; use bool, an integer type, an enum declared in this file, an optional or an array", .{name});
@@ -345,7 +363,7 @@ const Reader = struct {
     /// A function declared inside struct `owner`. The first parameter may
     /// be `*S` or `*const S` (or `*Self`). `null` when a type is unknown:
     /// calls to it then don't translate.
-    fn readMethod(r: *Reader, decl: Ast.Node.Index, owner: usize) Error!?Function {
+    fn readMethod(r: *Reader, decl: Ast.Node.Index, owner_ty: Type) Error!?Function {
         const t = r.tree;
         var buf: [1]Ast.Node.Index = undefined;
         const proto_node, const body = t.nodeData(decl).node_and_node;
@@ -369,7 +387,7 @@ const Reader = struct {
                 error.ModelError => return null,
                 else => return err,
             };
-            if (tn != ty_node and !(ty == .struct_type and ty.struct_type == owner)) return null;
+            if (tn != ty_node and !ty.eql(owner_ty)) return null;
             try params.append(r.a, .{ .name = pname, .ty = ty });
         }
         const ret_node = proto.ast.return_type.unwrap() orelse return null;
@@ -384,7 +402,8 @@ const Reader = struct {
             .ret = ret,
             .body = body,
             .node = decl,
-            .owner = owner,
+            .owner = if (owner_ty == .struct_type) owner_ty.struct_type else null,
+            .enum_owner = if (owner_ty == .enum_type) owner_ty.enum_type else null,
             .self_ptr = self_ptr,
         };
     }
@@ -395,6 +414,7 @@ const Reader = struct {
         const cd = t.fullContainerDecl(&buf, node).?;
         var fields: std.ArrayList(Struct.Field) = .empty;
         var ok = true;
+        var why: []const u8 = "";
         var self_names: std.ArrayList([]const u8) = .empty;
         for (cd.ast.members) |member| {
             if (t.fullVarDecl(member)) |vd| {
@@ -407,12 +427,14 @@ const Reader = struct {
             if (cf.comptime_token != null) continue;
             const type_node = cf.ast.type_expr.unwrap() orelse {
                 ok = false;
+                why = "a field has no type";
                 continue;
             };
             var d: Diagnostic = .{};
             var sub: Reader = .{ .a = r.a, .tree = r.tree, .diag = &d, .enums = r.enums, .structs = r.structs, .consts = r.consts };
             const ty = sub.resolveType(type_node) catch |err| switch (err) {
                 error.ModelError => {
+                    if (ok) why = try std.fmt.allocPrint(r.a, "field `{s}`: {s}", .{ t.tokenSlice(cf.ast.main_token), d.message });
                     ok = false;
                     continue;
                 },
@@ -420,7 +442,7 @@ const Reader = struct {
             };
             try fields.append(r.a, .{ .name = t.tokenSlice(cf.ast.main_token), .ty = ty, .default = cf.ast.value_expr.unwrap() });
         }
-        return .{ .name = name, .fields = fields.items, .ok = ok, .self_names = self_names.items };
+        return .{ .name = name, .fields = fields.items, .ok = ok, .self_names = self_names.items, .why = why };
     }
 
     fn intLiteral(r: *Reader, node: Ast.Node.Index) ?i128 {
@@ -511,6 +533,7 @@ pub fn read(a: Allocator, tree: *const Ast, path: []const u8, diag: *Diagnostic)
     // First pass: enums, structs and constants, so types can name them.
     var config_node: ?Ast.Node.Index = null;
     var struct_nodes: std.ArrayList(Ast.Node.Index) = .empty;
+    var enum_nodes: std.ArrayList(Ast.Node.Index) = .empty;
     for (t.rootDecls()) |decl| {
         const vd = t.fullVarDecl(decl) orelse continue;
         if (t.tokenTag(vd.ast.mut_token) != .keyword_const) continue;
@@ -522,6 +545,7 @@ pub fn read(a: Allocator, tree: *const Ast, path: []const u8, diag: *Diagnostic)
         }
         if (try r.enumDecl(name, init_node)) |e| {
             try r.enums.append(a, e);
+            try enum_nodes.append(a, init_node);
             continue;
         }
         if (isStructDecl(t, init_node)) {
@@ -579,7 +603,16 @@ pub fn read(a: Allocator, tree: *const Ast, path: []const u8, diag: *Diagnostic)
         defer r.this = null;
         for (cd.ast.members) |member| {
             if (t.nodeTag(member) != .fn_decl) continue;
-            if (try r.readMethod(member, si)) |f| try fns.append(a, f);
+            if (try r.readMethod(member, .{ .struct_type = si })) |f| try fns.append(a, f);
+        }
+    }
+    // Functions declared inside enums.
+    for (enum_nodes.items, 0..) |n, ei| {
+        var buf: [2]Ast.Node.Index = undefined;
+        const cd = t.fullContainerDecl(&buf, n).?;
+        for (cd.ast.members) |member| {
+            if (t.nodeTag(member) != .fn_decl) continue;
+            if (try r.readMethod(member, .{ .enum_type = ei })) |f| try fns.append(a, f);
         }
     }
 
@@ -601,7 +634,7 @@ pub fn read(a: Allocator, tree: *const Ast, path: []const u8, diag: *Diagnostic)
     var actions: std.ArrayList(usize) = .empty;
     var invariants: std.ArrayList(usize) = .empty;
     for (m.fns, 0..) |f, i| {
-        if (!f.is_pub or f.owner != null) continue;
+        if (!f.is_pub or f.owner != null or f.enum_owner != null) continue;
         if (std.mem.eql(u8, f.name, "init")) {
             m.init_fn = i;
             continue;

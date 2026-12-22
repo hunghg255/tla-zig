@@ -259,47 +259,53 @@ fn decodeScalar(comptime T: type, s: i64) T {
     };
 }
 
-fn encode(comptime T: type, v: T, out: []i64) void {
+fn encode(comptime T: type, v: *const T, out: []i64) void {
     switch (@typeInfo(T)) {
-        .optional => |o| out[0] = if (v) |x| encodeScalar(o.child, x) else null_slot,
+        .optional => |o| out[0] = if (v.*) |x| encodeScalar(o.child, x) else null_slot,
         .array => |a| {
-            const k = slotCount(a.child);
-            inline for (0..a.len) |i| encode(a.child, v[i], out[i * k .. (i + 1) * k]);
+            // A runtime loop: an array can hold thousands of elements.
+            const k = comptime slotCount(a.child);
+            for (v, 0..) |*e, i| encode(a.child, e, out[i * k ..][0..k]);
         },
         .@"struct" => |s| {
             comptime var at: usize = 0;
             inline for (comptime stateFields(T)) |f| {
                 const F = s.field_types[f];
                 const k = comptime slotCount(F);
-                encode(F, @field(v, s.field_names[f]), out[at .. at + k]);
+                if (s.layout == .@"packed") {
+                    // No plain pointers into a packed struct; its fields are small.
+                    const x: F = @field(v.*, s.field_names[f]);
+                    encode(F, &x, out[at .. at + k]);
+                } else encode(F, &@field(v, s.field_names[f]), out[at .. at + k]);
                 at += k;
             }
         },
-        else => out[0] = encodeScalar(T, v),
+        else => out[0] = encodeScalar(T, v.*),
     }
 }
 
-fn decode(comptime T: type, in: []const i64) T {
+/// Decodes into `r` in place, so a large value never sits on the stack.
+fn decode(comptime T: type, r: *T, in: []const i64) void {
     switch (@typeInfo(T)) {
-        .optional => |o| return if (in[0] == null_slot) null else decodeScalar(o.child, in[0]),
+        .optional => |o| r.* = if (in[0] == null_slot) null else decodeScalar(o.child, in[0]),
         .array => |a| {
-            const k = slotCount(a.child);
-            var r: T = undefined;
-            inline for (0..a.len) |i| r[i] = decode(a.child, in[i * k .. (i + 1) * k]);
-            return r;
+            const k = comptime slotCount(a.child);
+            for (r, 0..) |*e, i| decode(a.child, e, in[i * k ..][0..k]);
         },
         .@"struct" => |s| {
-            var r: T = undefined;
             comptime var at: usize = 0;
             inline for (comptime stateFields(T)) |f| {
                 const F = s.field_types[f];
                 const k = comptime slotCount(F);
-                @field(r, s.field_names[f]) = decode(F, in[at .. at + k]);
+                if (s.layout == .@"packed") {
+                    var x: F = undefined;
+                    decode(F, &x, in[at .. at + k]);
+                    @field(r, s.field_names[f]) = x;
+                } else decode(F, &@field(r, s.field_names[f]), in[at .. at + k]);
                 at += k;
             }
-            return r;
         },
-        else => return decodeScalar(T, in[0]),
+        else => r.* = decodeScalar(T, in[0]),
     }
 }
 
@@ -310,10 +316,21 @@ pub fn formatValue(comptime T: type, v: T, w: *Writer) Writer.Error!void {
         .@"enum" => try w.print(".{s}", .{@tagName(v)}),
         .optional => |o| if (v) |x| try formatValue(o.child, x, w) else try w.writeAll("null"),
         .array => |a| {
+            // A run of 4 or more equal elements prints once, as `x ** n`.
             try w.writeAll(".{ ");
-            inline for (0..a.len) |i| {
+            var i: usize = 0;
+            while (i < a.len) {
+                var run: usize = 1;
+                while (i + run < a.len and std.meta.eql(v[i], v[i + run])) run += 1;
                 if (i > 0) try w.writeAll(", ");
-                try formatValue(a.child, v[i], w);
+                if (run >= 4) {
+                    try formatValue(a.child, v[i], w);
+                    try w.print(" ** {d}", .{run});
+                    i += run;
+                } else {
+                    try formatValue(a.child, v[i], w);
+                    i += 1;
+                }
             }
             try w.writeAll(" }");
         },
@@ -535,7 +552,9 @@ const no_parent = std.math.maxInt(u32);
 pub fn Checker(comptime M: type) type {
     const R = Reflect(M);
     const N = R.slots;
-    const State = [N]i64;
+    // Large states (a model with a log or buffer of thousands of entries)
+    // are stored as their differences from the parent state.
+    const compact = N > 512;
 
     return struct {
         const Self = @This();
@@ -544,14 +563,28 @@ pub fn Checker(comptime M: type) type {
         out: *Writer,
         opts: Options,
 
-        states: std.ArrayList(State) = .empty,
+        /// Full mode: every state's slots, one after another.
+        full: std.ArrayList(i64) = .empty,
+        /// Compact mode: the first state in full, then each state as the
+        /// slots where it differs from its parent (or, with no parent, from
+        /// the first state).
+        base: []i64 = &.{},
+        delta_off: std.ArrayList(u32) = .empty,
+        delta_slot: std.ArrayList(u32) = .empty,
+        delta_val: std.ArrayList(i64) = .empty,
+        chain: std.ArrayList(u32) = .empty,
+        hashes: std.ArrayList(u64) = .empty,
+        count: u32 = 0,
+        /// Work buffers of N slots each.
+        bufs: []i64 = &.{},
+        raw: []u8 = &.{},
         parent: std.ArrayList(u32) = .empty,
         via: std.ArrayList(u32) = .empty,
         depth: std.ArrayList(u32) = .empty,
         cut: std.ArrayList(bool) = .empty,
         /// The error the action that made each state returned, if any.
         errs: std.ArrayList(?[]const u8) = .empty,
-        seen: std.AutoHashMapUnmanaged(State, u32) = .empty,
+        seen: std.HashMapUnmanaged(u32, void, IdCtx, std.hash_map.default_max_load_percentage) = .empty,
         edges: std.ArrayList(Edge) = .empty,
         generated: usize = 0,
         cut_count: usize = 0,
@@ -562,8 +595,6 @@ pub fn Checker(comptime M: type) type {
         cur_inst: u32 = no_parent,
         cur_phase: enum { initial, action, rule } = .initial,
         cur_rule: []const u8 = "",
-        initial_snapshot: State = undefined,
-
         const Edge = struct { from: u32, to: u32, inst: u32 };
 
         var active: ?*Self = null;
@@ -573,7 +604,15 @@ pub fn Checker(comptime M: type) type {
         }
 
         pub fn deinit(self: *Self) void {
-            self.states.deinit(self.gpa);
+            self.full.deinit(self.gpa);
+            self.gpa.free(self.base);
+            self.delta_off.deinit(self.gpa);
+            self.delta_slot.deinit(self.gpa);
+            self.delta_val.deinit(self.gpa);
+            self.chain.deinit(self.gpa);
+            self.hashes.deinit(self.gpa);
+            self.gpa.free(self.bufs);
+            self.gpa.free(self.raw);
             self.parent.deinit(self.gpa);
             self.via.deinit(self.gpa);
             self.depth.deinit(self.gpa);
@@ -585,20 +624,127 @@ pub fn Checker(comptime M: type) type {
 
         // -- state <-> globals ------------------------------------------------
 
-        fn load(s: *const State) void {
-            inline for (R.vars, 0..) |v, i| {
-                const T = @TypeOf(@field(M, v));
-                @field(M, v) = decode(T, s[R.offsets[i] .. R.offsets[i] + slotCount(T)]);
+        // -- stored states ----------------------------------------------------
+
+        const IdCtx = struct {
+            c: *const Self,
+            pub fn hash(ctx: IdCtx, id: u32) u64 {
+                return ctx.c.hashes.items[id];
+            }
+            pub fn eql(_: IdCtx, a: u32, b: u32) bool {
+                return a == b;
+            }
+        };
+
+        const SlotsCtx = struct {
+            c: *Self,
+            pub fn hash(_: SlotsCtx, s: []const i64) u64 {
+                return hashSlots(s);
+            }
+            pub fn eql(ctx: SlotsCtx, s: []const i64, id: u32) bool {
+                if (ctx.c.hashes.items[id] != hashSlots(s)) return false;
+                return std.mem.eql(i64, s, ctx.c.stateAt(id, ctx.c.buf(.scratch)));
+            }
+        };
+
+        fn hashSlots(s: []const i64) u64 {
+            return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(s));
+        }
+
+        const Buf = enum { snapshot, base, start, cur, next, scratch, view };
+
+        fn buf(self: *Self, b: Buf) []i64 {
+            const i = @intFromEnum(b);
+            return self.bufs[i * N ..][0..N];
+        }
+
+        /// The slots of state `id`. In full mode a view of the store, valid
+        /// until the next `add`; in compact mode rebuilt into `out`.
+        fn stateAt(self: *Self, id: u32, out: []i64) []const i64 {
+            if (!compact) return self.full.items[@as(usize, id) * N ..][0..N];
+            self.chain.clearRetainingCapacity();
+            var x = id;
+            while (x != no_parent) : (x = self.parent.items[x]) self.chain.append(self.gpa, x) catch @panic("out of memory");
+            @memcpy(out, self.base);
+            var i = self.chain.items.len;
+            while (i > 0) {
+                i -= 1;
+                const sid = self.chain.items[i];
+                const lo = self.delta_off.items[sid];
+                const hi = self.delta_off.items[sid + 1];
+                for (self.delta_slot.items[lo..hi], self.delta_val.items[lo..hi]) |slot, v| out[slot] = v;
+            }
+            return out;
+        }
+
+        /// Stores state `s`, whose parent's slots are `from` (or the first
+        /// state's, for a state with no parent).
+        fn store(self: *Self, s: []const i64, from: ?[]const i64, h: u64) !u32 {
+            const id = self.count;
+            self.count += 1;
+            try self.hashes.append(self.gpa, h);
+            if (!compact) {
+                try self.full.appendSlice(self.gpa, s);
+                return id;
+            }
+            if (self.base.len == 0) self.base = try self.gpa.dupe(i64, s);
+            if (self.delta_off.items.len == 0) try self.delta_off.append(self.gpa, 0);
+            const ref = from orelse self.base;
+            for (s, ref, 0..) |a, b, slot| if (a != b) {
+                try self.delta_slot.append(self.gpa, @intCast(slot));
+                try self.delta_val.append(self.gpa, a);
+            };
+            try self.delta_off.append(self.gpa, @intCast(self.delta_slot.items.len));
+            return id;
+        }
+
+        /// The bytes of every state variable, one after another.
+        const raw_size = blk: {
+            var n: usize = 0;
+            for (R.vars) |v| n += @sizeOf(@TypeOf(@field(M, v)));
+            break :blk n;
+        };
+
+        fn rawSave(out: []u8) void {
+            var at: usize = 0;
+            inline for (R.vars) |v| {
+                const b = std.mem.asBytes(&@field(M, v));
+                @memcpy(out[at..][0..b.len], b);
+                at += b.len;
             }
         }
 
-        fn save() State {
-            var s: State = undefined;
+        fn rawLoad(in: []const u8) void {
+            var at: usize = 0;
+            inline for (R.vars) |v| {
+                const b = std.mem.asBytes(&@field(M, v));
+                @memcpy(b, in[at..][0..b.len]);
+                at += b.len;
+            }
+        }
+
+        fn rawSame(in: []const u8) bool {
+            var at: usize = 0;
+            inline for (R.vars) |v| {
+                const b = std.mem.asBytes(&@field(M, v));
+                if (!std.mem.eql(u8, b, in[at..][0..b.len])) return false;
+                at += b.len;
+            }
+            return true;
+        }
+
+        fn load(s: []const i64) void {
             inline for (R.vars, 0..) |v, i| {
                 const T = @TypeOf(@field(M, v));
-                encode(T, @field(M, v), s[R.offsets[i] .. R.offsets[i] + slotCount(T)]);
+                decode(T, &@field(M, v), s[R.offsets[i] .. R.offsets[i] + slotCount(T)]);
             }
-            return s;
+        }
+
+        fn save(s: []i64) void {
+            inline for (R.vars, 0..) |v, i| {
+                const T = @TypeOf(@field(M, v));
+                encode(T, &@field(M, v), s[R.offsets[i] .. R.offsets[i] + slotCount(T)]);
+            }
         }
 
         // -- calling the model -------------------------------------------------
@@ -686,12 +832,17 @@ pub fn Checker(comptime M: type) type {
 
         // -- reporting ---------------------------------------------------------
 
-        fn writeState(self: *Self, s: *const State) Writer.Error!void {
+        fn writeState(self: *Self, s: []const i64) Writer.Error!void {
             const w = self.out;
             inline for (R.vars, 0..) |v, i| {
                 const T = @TypeOf(@field(M, v));
                 try w.print("  {s} = ", .{v});
-                try formatValue(T, decode(T, s[R.offsets[i] .. R.offsets[i] + slotCount(T)]), w);
+                // Static storage: a decoded value can be too large for the stack.
+                const Tmp = struct {
+                    var value: T = undefined;
+                };
+                decode(T, &Tmp.value, s[R.offsets[i] .. R.offsets[i] + slotCount(T)]);
+                try formatValue(T, Tmp.value, w);
                 try w.writeAll("\n");
             }
         }
@@ -714,7 +865,7 @@ pub fn Checker(comptime M: type) type {
                 if (self.errs.items[id]) |e| try w.print(" returned error.{s}", .{e});
                 try w.writeAll(">\n");
             }
-            try self.writeState(&self.states.items[id]);
+            try self.writeState(self.stateAt(id, self.buf(.view)));
         }
 
         fn writeTrace(self: *Self, id: u32) !usize {
@@ -734,7 +885,7 @@ pub fn Checker(comptime M: type) type {
         }
 
         fn distinct(self: *Self) usize {
-            return self.states.items.len - self.cut_count;
+            return self.count - self.cut_count;
         }
 
         fn finish(self: *Self, outcome: Outcome) !Outcome {
@@ -748,7 +899,7 @@ pub fn Checker(comptime M: type) type {
                 });
             }
             try self.out.flush();
-            load(&self.initial_snapshot);
+            load(self.buf(.snapshot));
             active = null;
             panic_report = null;
             return o;
@@ -777,7 +928,7 @@ pub fn Checker(comptime M: type) type {
                     w.print("> panics: {s}\n", .{msg}) catch {};
                 },
             }
-            const left = if (self.cur_phase == .action and self.cur_state != no_parent) self.states.items.len - self.cur_state - 1 else 0;
+            const left = if (self.cur_phase == .action and self.cur_state != no_parent) self.count - self.cur_state - 1 else 0;
             self.writeStats(left) catch {};
             if (self.opts.machine) {
                 w.print("@@tla-zig verdict=panic name=- distinct={d} generated={d} trace={d} depth={d}\n", .{
@@ -791,12 +942,13 @@ pub fn Checker(comptime M: type) type {
 
         const Added = struct { id: u32, is_new: bool };
 
-        fn add(self: *Self, s: State, parent_id: u32, inst: u32) !Added {
-            const gop = try self.seen.getOrPut(self.gpa, s);
-            if (gop.found_existing) return .{ .id = gop.value_ptr.*, .is_new = false };
-            const id: u32 = @intCast(self.states.items.len);
-            gop.value_ptr.* = id;
-            try self.states.append(self.gpa, s);
+        /// Adds state `s`, reached from `parent_id`, whose slots are `from`.
+        fn add(self: *Self, s: []const i64, from: ?[]const i64, parent_id: u32, inst: u32) !Added {
+            const h = hashSlots(s);
+            const gop = try self.seen.getOrPutContextAdapted(self.gpa, s, SlotsCtx{ .c = self }, IdCtx{ .c = self });
+            if (gop.found_existing) return .{ .id = gop.key_ptr.*, .is_new = false };
+            const id = try self.store(s, from, h);
+            gop.key_ptr.* = id;
             try self.parent.append(self.gpa, parent_id);
             try self.via.append(self.gpa, inst);
             const d: u32 = if (parent_id == no_parent) 0 else self.depth.items[parent_id] + 1;
@@ -864,16 +1016,18 @@ pub fn Checker(comptime M: type) type {
         fn initialStates(self: *Self) !void {
             // Variables declared `= undefined` hold garbage until set.
             self.setAny(0);
-            const base = save();
+            const base = self.buf(.base);
+            save(base);
             self.cur_phase = .initial;
             for (0..self.anyCount()) |combo| {
-                load(&base);
+                load(base);
                 self.setAny(combo);
                 if (@hasDecl(M, "init")) {
                     const F = @TypeOf(M.init);
-                    const start = save();
+                    const start = self.buf(.start);
+                    save(start);
                     for (0..R.comboCount(F)) |c| {
-                        load(&start);
+                        load(start);
                         const args = R.argsFor(F, c);
                         const Ret = @typeInfo(F).@"fn".return_type.?;
                         if (@typeInfo(Ret) == .error_union) {
@@ -882,11 +1036,15 @@ pub fn Checker(comptime M: type) type {
                             @call(.auto, M.init, args);
                         }
                         self.generated += 1;
-                        _ = try self.add(save(), no_parent, no_parent);
+                        const next = self.buf(.next);
+                        save(next);
+                        _ = try self.add(next, null, no_parent, no_parent);
                     }
                 } else {
                     self.generated += 1;
-                    _ = try self.add(save(), no_parent, no_parent);
+                    const next = self.buf(.next);
+                    save(next);
+                    _ = try self.add(next, null, no_parent, no_parent);
                 }
             }
             self.cur_phase = .action;
@@ -895,17 +1053,19 @@ pub fn Checker(comptime M: type) type {
         pub fn run(self: *Self) !Outcome {
             active = self;
             panic_report = reportPanic;
+            self.bufs = try self.gpa.alloc(i64, N * @typeInfo(Buf).@"enum".field_names.len);
+            self.raw = try self.gpa.alloc(u8, raw_size);
             self.setAny(0);
-            self.initial_snapshot = save();
+            save(self.buf(.snapshot));
 
             try self.initialStates();
-            const initial = self.states.items.len;
+            const initial = self.count;
             try self.header(initial);
             try self.out.flush();
 
             for (0..initial) |i| {
                 const id: u32 = @intCast(i);
-                load(&self.states.items[id]);
+                load(self.stateAt(id, self.buf(.view)));
                 if (self.checkNew(id)) |name| {
                     try self.out.print("Error: Invariant {s} is violated by the initial state:\n", .{name});
                     const n = try self.writeTrace(id);
@@ -916,32 +1076,41 @@ pub fn Checker(comptime M: type) type {
 
             const want_graph = R.properties.len > 0;
             var head: usize = 0;
-            while (head < self.states.items.len) : (head += 1) {
+            while (head < self.count) : (head += 1) {
                 const sid: u32 = @intCast(head);
                 if (self.cut.items[sid]) continue;
                 if (self.distinct() >= self.opts.max_states) {
                     try self.out.print("Stopped: reached --max-states ({d}) before the search finished.\n", .{self.opts.max_states});
                     try self.out.writeAll("The model may have an unbounded state. Cap it with a guard or a constraint.\n");
-                    try self.writeStats(self.states.items.len - head);
+                    try self.writeStats(self.count - head);
                     return self.finish(.{ .verdict = .incomplete });
                 }
-                const cur = self.states.items[sid];
+                const cur = self.buf(.cur);
+                const got = self.stateAt(sid, cur);
+                if (got.ptr != cur.ptr) @memcpy(cur, got);
+                const next = self.buf(.next);
+                // Decode once; before each action, put the globals' bytes
+                // back. An action that wrote nothing leaves the bytes as they
+                // were, which is cheap to see even for a large state.
+                load(cur);
+                rawSave(self.raw);
                 for (0..R.instance_count) |i| {
                     const inst: u32 = @intCast(i);
-                    load(&cur);
+                    if (i > 0) rawLoad(self.raw);
                     self.cur_state = sid;
                     self.cur_inst = inst;
                     const err = callInstance(inst);
-                    const next = save();
-                    if (std.mem.eql(i64, &next, &cur)) continue;
+                    if (rawSame(self.raw)) continue;
+                    save(next);
+                    if (std.mem.eql(i64, next, cur)) continue;
                     self.generated += 1;
-                    const added = try self.add(next, sid, inst);
+                    const added = try self.add(next, cur, sid, inst);
                     if (added.is_new) {
                         if (err) |e| self.errs.items[added.id] = @errorName(e);
                         if (self.checkNew(added.id)) |name| {
                             try self.out.print("Error: Invariant {s} is violated.\n", .{name});
                             const n = try self.writeTrace(added.id);
-                            try self.writeStats(self.states.items.len - head - 2);
+                            try self.writeStats(self.count - head - 2);
                             return self.finish(.{ .verdict = .invariant, .name = name, .trace_len = n });
                         }
                     }
@@ -969,7 +1138,7 @@ pub fn Checker(comptime M: type) type {
         };
 
         fn buildGraph(self: *Self) !Graph {
-            const n = self.states.items.len;
+            const n = self.count;
             const off = try self.gpa.alloc(u32, n + 1);
             @memset(off, 0);
             for (self.edges.items) |e| off[e.from + 1] += 1;
@@ -994,12 +1163,12 @@ pub fn Checker(comptime M: type) type {
         }
 
         fn evalAll(self: *Self, name: []const u8) ![]bool {
-            const vals = try self.gpa.alloc(bool, self.states.items.len);
+            const vals = try self.gpa.alloc(bool, self.count);
             self.cur_phase = .rule;
             self.cur_rule = name;
-            for (self.states.items, 0..) |*s, i| {
+            for (0..self.count) |i| {
                 self.cur_state = @intCast(i);
-                load(s);
+                load(self.stateAt(@intCast(i), self.buf(.view)));
                 vals[i] = ruleByName(name);
             }
             self.cur_phase = .action;
@@ -1228,7 +1397,7 @@ pub fn Checker(comptime M: type) type {
             defer self.freeGraph(g);
             const kinds = try self.fairness();
             defer self.gpa.free(kinds);
-            const n = self.states.items.len;
+            const n = self.count;
 
             inline for (R.properties) |prop| {
                 const p = try self.evalAll(prop.p);
@@ -1379,7 +1548,7 @@ pub fn Checker(comptime M: type) type {
                     try writeLabel(w, edgeInst(g, states[i - 1], sid));
                     try w.writeAll(">\n");
                 }
-                try self.writeState(&self.states.items[sid]);
+                try self.writeState(self.stateAt(sid, self.buf(.view)));
             }
             if (moved) {
                 try w.print("Back to state {d}: <", .{entry_pos});

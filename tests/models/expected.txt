@@ -24,3 +24,4 @@ struct_nested           1
 struct_methods          0
 struct_errdefer         1
 struct_self             1
+real_patterns           1

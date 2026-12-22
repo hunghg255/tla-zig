@@ -1,6 +1,12 @@
-# Real code: a vendored third-party ring buffer and Zig standard library
-# types. Struct state is checked by the native engine only, for now.
+# Real code: files vendored unmodified from TheAlgorithms/Zig (ring buffer,
+# two-phase commit, Raft) and Zig standard library types. The models import
+# the code from another file, which only the native engine checks.
 # model                 exit status   engine
 ring_buffer_check       0             native
 std_containers          0             native
 bit_set_count           1             native
+tpc_check               0             native
+tpc_duplicate_vote      1             native
+tpc_no_response         1             native
+raft_late_vote          1             native
+raft_double_vote        1             native-release

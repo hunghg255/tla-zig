@@ -46,6 +46,13 @@ engines; they become TLA+ records. Structs from other files or std
 the native engine: import the real code and call it from actions. Don't let a
 `*S` method read its receiver's state variable by name, and call `*S`
 methods in their own statement, or the translation refuses the file.
+The translation also handles `const assert = std.debug.assert;`, type
+aliases, functions inside enums, and local pointers (`const n = &nodes[i];`).
+To translate code from another file, paste it above the model.
+
+To check real code, write a harness that imports it and offers each message
+the environment may send, including duplicated and late ones: that is where
+the bugs are.
 
 Concurrency: give each worker a program counter (an enum, or an array of
 them) and make one action run one step of one worker: `pub fn step(w: u1)`.
