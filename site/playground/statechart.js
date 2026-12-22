@@ -26,11 +26,12 @@ const clip = (s) => (s.length > MAX_CHARS ? `${s.slice(0, MAX_CHARS - 1)}…` : 
  * - graph: { nodes: [{ id, depth, initial, values }], edges: [{ from, to, label }] }
  * - vars: state variable names
  * - path: state ids of the counterexample, in order (may be empty)
+ * - pathLabels: the call that led to each of them
  * - bad: { from, label, text } when a call panicked (drawn as an extra card)
  * - loop: { from, to, label } for a temporal counterexample's loop
  * Returns { focus(stateId) }.
  */
-export function renderStatechart(root, { graph, vars, path = [], bad = null, loop = null, badState = null }) {
+export function renderStatechart(root, { graph, vars, path = [], pathLabels = [], bad = null, loop = null, badState = null }) {
   // ---------------------------------------------------------------- cards
   const nodes = graph.nodes.map((n) => ({
     ...n,
@@ -62,9 +63,9 @@ export function renderStatechart(root, { graph, vars, path = [], bad = null, loo
     } else merged.set(key, { from, to, labels: [label], kind });
   };
   for (const e of graph.edges) addEdge(e.from, e.to, e.label, null);
-  const onPath = new Set();
-  for (let i = 1; i < path.length; i++) onPath.add(`${path[i - 1]}>${path[i]}`);
-  for (const key of onPath) if (merged.has(key)) merged.get(key).kind = "path";
+  // The graph lacks the last step when the search stopped at a broken rule,
+  // so the path adds its own edges.
+  for (let i = 1; i < path.length; i++) addEdge(path[i - 1], path[i], pathLabels[i], "path");
   if (loop) addEdge(loop.from, loop.to, loop.label, "loop");
   if (bad) addEdge(bad.from, "bad", bad.label, "bad");
   const edges = [...merged.values()].filter((e) => byId.has(e.from) && byId.has(e.to));
@@ -191,12 +192,23 @@ export function renderStatechart(root, { graph, vars, path = [], bad = null, loo
     })
     .join("");
 
+  // The minimap: every card at a glance, and the part in view as a frame.
+  const extra = 120; // room for arrows around the right side
+  const mapW = totalW + extra;
+  const mapScale = Math.min(180 / mapW, 130 / totalH);
+  const mapSvg = nodes
+    .map((n) => {
+      const tone = n.isPanic || n.id === badState ? "bad" : pathSet.has(n.id) ? "path" : "";
+      return `<rect class="mini ${tone}" x="${n.x}" y="${n.y}" width="${cardW}" height="${n.h}"/>`;
+    })
+    .join("");
+
   root.innerHTML = `<div class="chart">
     <div class="chart-tools">
       <button type="button" data-zoom="in" aria-label="Zoom in">+</button>
       <button type="button" data-zoom="out" aria-label="Zoom out">−</button>
       <button type="button" data-zoom="fit">Fit</button>
-      <p class="chart-legend"><span class="key start"></span>start <span class="key path"></span>path to the bug <span class="key bad"></span>where it broke</p>
+      <p class="chart-legend"><span><i class="key start"></i>start</span> <span><i class="key path"></i>path to the bug</span> <span><i class="key bad"></i>where it broke</span></p>
     </div>
     <svg class="chart-svg" role="img" aria-label="State graph with ${nodes.length} states">
       <defs>
@@ -204,17 +216,30 @@ export function renderStatechart(root, { graph, vars, path = [], bad = null, loo
       </defs>
       <g class="viewport">${edgeSvg}${nodeSvg}</g>
     </svg>
+    <svg class="chart-map" aria-hidden="true" width="${Math.max(60, mapW * mapScale)}" height="${Math.max(30, totalH * mapScale)}" viewBox="0 0 ${mapW} ${totalH}">
+      ${mapSvg}
+      <rect class="mini-view" vector-effect="non-scaling-stroke"/>
+    </svg>
   </div>`;
 
   // ---------------------------------------------------------------- pan and zoom
-  const svg = root.querySelector("svg");
+  const svg = root.querySelector(".chart-svg");
   const vp = root.querySelector(".viewport");
   let scale = 1;
   let tx = 0;
   let ty = 0;
   const margin = 40;
-  const extra = 120; // room for arrows around the right side
-  const apply = () => vp.setAttribute("transform", `translate(${tx},${ty}) scale(${scale})`);
+  const map = root.querySelector(".chart-map");
+  const frame = root.querySelector(".mini-view");
+  const apply = () => {
+    vp.setAttribute("transform", `translate(${tx},${ty}) scale(${scale})`);
+    const r = svg.getBoundingClientRect();
+    frame.setAttribute("x", -tx / scale);
+    frame.setAttribute("y", -ty / scale);
+    frame.setAttribute("width", r.width / scale);
+    frame.setAttribute("height", r.height / scale);
+  };
+  new ResizeObserver(() => svg.isConnected && apply()).observe(svg);
   const fit = () => {
     const r = svg.getBoundingClientRect();
     // Fit the whole chart when that keeps the text readable; otherwise fit
@@ -239,7 +264,7 @@ export function renderStatechart(root, { graph, vars, path = [], bad = null, loo
     apply();
   };
   const zoomAt = (factor, cx, cy) => {
-    const next = Math.min(3, Math.max(0.1, scale * factor));
+    const next = Math.min(3, Math.max(0.05, scale * factor));
     tx = cx - ((cx - tx) * next) / scale;
     ty = cy - ((cy - ty) * next) / scale;
     scale = next;
@@ -277,6 +302,21 @@ export function renderStatechart(root, { graph, vars, path = [], bad = null, loo
   };
   svg.addEventListener("pointerup", end);
   svg.addEventListener("pointercancel", end);
+  // Click or drag on the minimap to look at that part of the chart.
+  const lookAt = (e) => {
+    const p = new DOMPoint(e.clientX, e.clientY).matrixTransform(map.getScreenCTM().inverse());
+    const r = svg.getBoundingClientRect();
+    tx = r.width / 2 - p.x * scale;
+    ty = r.height / 2 - p.y * scale;
+    apply();
+  };
+  map.addEventListener("pointerdown", (e) => {
+    map.setPointerCapture(e.pointerId);
+    lookAt(e);
+  });
+  map.addEventListener("pointermove", (e) => {
+    if (e.buttons & 1) lookAt(e);
+  });
   root.querySelector(".chart-tools").addEventListener("click", (e) => {
     const z = e.target.closest("button")?.dataset.zoom;
     const r = svg.getBoundingClientRect();

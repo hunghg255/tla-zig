@@ -332,7 +332,7 @@ function prepareChart(r) {
     return;
   }
   const path = r.trace.map((t) => t.id);
-  const data = { graph: r.graph, vars: r.vars, path };
+  const data = { graph: r.graph, vars: r.vars, path, pathLabels: r.trace.map((t) => t.label) };
   if (r.verdict === "invariant") data.badState = path[path.length - 1];
   if (r.verdict === "panic" && path.length && r.failedCall) {
     data.bad = { from: path[path.length - 1], label: r.failedCall, text: `${r.failedCall} panics: ${lineOf(r.message).text}` };

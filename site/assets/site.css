@@ -671,3 +671,23 @@ th { font-weight: 750; border-bottom-width: 2px; }
   text-underline-offset: 0.2em;
 }
 .play-trace button.step-n:hover { color: var(--link); }
+
+.chart-map {
+  position: absolute;
+  right: 0.8rem;
+  bottom: 0.8rem;
+  padding: 6px;
+  box-sizing: content-box;
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+  background: var(--paper);
+  cursor: pointer;
+  touch-action: none;
+}
+.mini { fill: var(--muted); fill-opacity: 0.35; }
+.mini.path { fill: var(--zig); fill-opacity: 1; }
+.mini.bad { fill: var(--bad); fill-opacity: 1; }
+.mini-view { fill: var(--link); fill-opacity: 0.1; stroke: var(--link); stroke-width: 1.5; }
+@media (max-width: 640px) { .chart-map { display: none; } }
+.chart-legend span { display: inline-flex; align-items: center; gap: 0.35rem; white-space: nowrap; }
+@media (max-width: 900px) { .chart-panel .chart-svg { flex: none; height: min(30rem, 65dvh); } }
