@@ -55,7 +55,7 @@ A GitHub Actions workflow builds and publishes it to GitHub Pages when the site,
 
 ### Translations
 
-The docs are in English and Vietnamese. The Vietnamese page for `docs/<page>.md` is `docs/vi/<page>.md`, and it holds only the prose: a line with `[[code]]` takes the next code block of the English page. When you add a heading or a code block to an English page, add it to the Vietnamese one too, or the build fails. The words around the content (menus, buttons) are in `site/ui.mjs`.
+The docs are in English and Vietnamese. The Vietnamese page for `docs/<page>.md` is `docs/vi/<page>.md`, and it holds only the prose: a line with `[[code]]` takes the next code block of the English page. When you add a heading or a code block to an English page, add it to the Vietnamese one too, or the build fails. The words around the content (menus, buttons) are in `site/ui.mjs`, and what the playground says while it runs is in `site/playground/words.js`.
 
 ## The playground
 

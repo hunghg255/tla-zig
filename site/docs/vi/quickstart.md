@@ -3,7 +3,7 @@ title: Bắt đầu nhanh
 summary: Viết model cho cuộc tranh chiếc vé cuối cùng, chạy tla-zig, rồi đọc chuỗi lời gọi làm nó hỏng.
 ---
 
-Bạn có thể làm theo ngay trong [playground](site:playground/#example=tickets), chạy trên trình duyệt.
+Bạn có thể làm theo ngay trong [playground](page:playground/#example=tickets), chạy trên trình duyệt.
 
 ## 1. Viết model
 

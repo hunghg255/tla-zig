@@ -2,6 +2,9 @@
 import { esc, highlightTla, highlightZig } from "../assets/highlight.js";
 import { MARK_END, MARK_START } from "./checker.js";
 import { renderStatechart } from "./statechart.js";
+import { words } from "./words.js";
+
+const t = words[document.documentElement.lang] ?? words.en;
 
 const MAX_STATES = 300_000;
 const examples = JSON.parse(document.getElementById("examples").textContent);
@@ -90,9 +93,9 @@ function setSource(source, name) {
   badLine = 0;
   render();
   code.scrollTop = 0;
-  resultPanel.innerHTML = `<p class="play-empty">Press Run to check every order of calls to this model.</p>`;
-  setChart(null, `<p class="play-empty">Run the model to see the graph of its states.</p>`);
-  tlaPanel.innerHTML = `<p class="play-empty">Run the model to see its TLA+ translation.</p>`;
+  resultPanel.innerHTML = `<p class="play-empty">${t.emptyResult}</p>`;
+  setChart(null, `<p class="play-empty">${t.emptyChart}</p>`);
+  tlaPanel.innerHTML = `<p class="play-empty">${t.emptyTla}</p>`;
 }
 
 picker.addEventListener("change", () => {
@@ -124,17 +127,29 @@ async function unpack(s) {
   return new TextDecoder().decode(bytes);
 }
 
+const sourceHash = async () => `#code=${await pack(code.value)}&file=${encodeURIComponent(fileName)}`;
+
+// Switching language keeps the model, with any edits to it.
+document.querySelector(".lang")?.addEventListener("click", async (e) => {
+  if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+  e.preventDefault();
+  const url = new URL(e.currentTarget.href);
+  const ex = examples.find((x) => x.id === picker.value);
+  url.hash = ex?.source === code.value ? `#example=${ex.id}` : await sourceHash();
+  location.href = url.href;
+});
+
 $("share").addEventListener("click", async () => {
-  const hash = `#code=${await pack(code.value)}&file=${encodeURIComponent(fileName)}`;
+  const hash = await sourceHash();
   history.replaceState(null, "", hash);
   const button = $("share");
   try {
     await navigator.clipboard.writeText(location.href);
-    button.textContent = "Link copied";
+    button.textContent = t.shared;
   } catch {
-    button.textContent = "Link is in the address bar";
+    button.textContent = t.shareManual;
   }
-  setTimeout(() => (button.textContent = "Copy link"), 1800);
+  setTimeout(() => (button.textContent = t.share), 1800);
 });
 
 async function loadFromHash() {
@@ -161,7 +176,7 @@ function stop() {
 
 function setRunning(on) {
   running = on;
-  runButton.textContent = on ? "Stop" : "Run";
+  runButton.textContent = on ? t.stop : t.run;
   runButton.classList.toggle("stop", on);
 }
 
@@ -172,28 +187,28 @@ function run() {
   markLine(0);
   setRunning(true);
   showTab("result");
-  resultPanel.innerHTML = `<p class="play-status">Translating ${esc(fileName)}…</p>`;
-  setChart(null, `<p class="play-status">Checking…</p>`);
+  resultPanel.innerHTML = `<p class="play-status">${t.translating(esc(fileName))}</p>`;
+  setChart(null, `<p class="play-status">${t.checking}</p>`);
   worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
   const started = performance.now();
   worker.onmessage = ({ data }) => {
     switch (data.type) {
       case "translated":
-        tlaPanel.innerHTML = `<figure class="code" data-lang="TLA+"><pre><code>${highlightTla(data.tla)}</code></pre></figure><figure class="code" data-lang="TLC config"><pre><code>${esc(data.cfg)}</code></pre></figure>`;
-        resultPanel.innerHTML = `<p class="play-status">Checking…</p>`;
+        tlaPanel.innerHTML = `<figure class="code" data-lang="TLA+"><pre><code>${highlightTla(data.tla)}</code></pre></figure><figure class="code" data-lang="${t.tlcConfig}"><pre><code>${esc(data.cfg)}</code></pre></figure>`;
+        resultPanel.innerHTML = `<p class="play-status">${t.checking}</p>`;
         break;
       case "progress":
-        resultPanel.innerHTML = `<p class="play-status">Checking: ${data.distinct.toLocaleString("en-US")} states so far, ${data.queue.toLocaleString("en-US")} waiting.</p>`;
+        resultPanel.innerHTML = `<p class="play-status">${t.progress(n(data.distinct), n(data.queue))}</p>`;
         break;
       case "unsupported":
         stop();
-        setChart(null, `<p class="play-empty">No graph: the file couldn't be checked.</p>`);
+        setChart(null, `<p class="play-empty">${t.noGraphFile}</p>`);
         showUnsupported(data);
         break;
       case "crash":
         stop();
-        setChart(null, `<p class="play-empty">No graph: the check stopped.</p>`);
-        resultPanel.innerHTML = verdictBlock("bad", "The playground can't check this file", `<p>${esc(data.message)}</p><p>Check it with the CLI: <code>tla-zig ${esc(fileName)}</code>.</p>`);
+        setChart(null, `<p class="play-empty">${t.noGraphStopped}</p>`);
+        resultPanel.innerHTML = verdictBlock("bad", t.crashTitle, `<p>${esc(data.message)}</p><p>${t.crashHint(esc(fileName))}</p>`);
         break;
       case "result":
         stop();
@@ -204,15 +219,14 @@ function run() {
   };
   worker.onerror = (e) => {
     stop();
-    resultPanel.innerHTML = verdictBlock("bad", "The playground stopped", `<p>${esc(e.message || "The worker failed to start.")}</p>`);
+    resultPanel.innerHTML = verdictBlock("bad", t.workerTitle, `<p>${esc(e.message || t.workerFailed)}</p>`);
   };
   worker.postMessage({ fileName, source: code.value, maxStates: MAX_STATES });
 }
 
 // ------------------------------------------------------------------ results
 
-const n = (x) => x.toLocaleString("en-US");
-const plural = (k, word) => `${n(k)} ${word}${k === 1 ? "" : "s"}`;
+const n = (x) => x.toLocaleString(t.locale);
 
 function verdictBlock(tone, title, body) {
   return `<div class="verdict ${tone}"><h2>${title}</h2>${body}</div>`;
@@ -220,18 +234,10 @@ function verdictBlock(tone, title, body) {
 
 function showUnsupported(d) {
   if (d.line) markLine(d.line);
-  const where = d.line ? ` (line ${d.line})` : "";
-  if (d.stage === "parse") {
-    resultPanel.innerHTML = verdictBlock("bad", "This isn't valid Zig yet", `<p>${esc(d.message)}${where}.</p>`);
-  } else if (d.stage === "model") {
-    resultPanel.innerHTML = verdictBlock("bad", "tla-zig can't read this model", `<p>${esc(d.message)}${where}.</p>`);
-  } else {
-    resultPanel.innerHTML = verdictBlock(
-      "bad",
-      "The TLA+ translation can't handle this file",
-      `<p>${esc(d.message.replace(/; check this file with --engine native$/, ""))}${where}.</p><p>The playground runs the translation, so it checks what the translation supports. The CLI's native engine runs your real Zig and can check this file: <code>tla-zig ${esc(fileName)}</code>.</p>`,
-    );
-  }
+  const message = esc(d.message.replace(/; check this file with --engine native$/, "")) + (d.line ? t.atLine(d.line) : "");
+  const title = { parse: t.parseTitle, model: t.modelTitle }[d.stage] ?? t.translateTitle;
+  const hint = d.stage === "parse" || d.stage === "model" ? "" : `<p>${t.translateHint(esc(fileName))}</p>`;
+  resultPanel.innerHTML = verdictBlock("bad", title, `<p>${message}.</p>${hint}`);
 }
 
 function lineOf(message) {
@@ -251,7 +257,7 @@ function marked(s) {
 
 function traceHtml(r, last) {
   const items = r.trace.map(
-    (st, i) => `<li><p class="step"><button type="button" class="step-n" data-state="${st.id}" title="Show in the statechart">State ${i + 1}</button> <span class="call">${esc(st.label)}</span></p>
+    (st, i) => `<li><p class="step"><button type="button" class="step-n" data-state="${st.id}" title="${t.showInChart}">${t.state(i + 1)}</button> ${st.label === "Initial predicate" ? `<strong>${t.initial}</strong>` : `<span class="call">${esc(st.label)}</span>`}</p>
       <dl>${r.vars.map((v, j) => `<div><dt>${esc(v)}</dt><dd>${marked(st.values[j])}</dd></div>`).join("")}</dl></li>`,
   );
   if (last) items.push(last);
@@ -259,57 +265,48 @@ function traceHtml(r, last) {
 }
 
 function stats(r, ms) {
-  return `<p class="play-stats">${plural(r.distinct, "distinct state")}, ${plural(r.generated, "state")} generated, search depth ${n(r.depth)}, ${ms < 1000 ? `${Math.max(1, Math.round(ms))} ms` : `${(ms / 1000).toFixed(1)} s`}.</p>`;
+  const time = ms < 1000 ? `${n(Math.max(1, Math.round(ms)))} ms` : `${(ms / 1000).toLocaleString(t.locale, { minimumFractionDigits: 1, maximumFractionDigits: 1 })} s`;
+  return `<p class="play-stats">${t.stats(r, n, time)}</p>`;
 }
 
 function showResult(r, ms) {
+  const steps = Math.max(0, (r.trace?.length ?? 0) - 1);
+  let verdict;
+  let trace = "";
   switch (r.verdict) {
     case "pass":
-      resultPanel.innerHTML =
-        verdictBlock("good", "No error found", `<p>Every order of calls, with every value of their parameters, keeps every rule and never panics. That holds for the values tla-zig tries for each type.</p>`) + stats(r, ms);
+      verdict = verdictBlock("good", t.passTitle, `<p>${t.passBody}</p>`);
       break;
     case "incomplete":
-      resultPanel.innerHTML =
-        verdictBlock("warn", `Stopped after ${n(MAX_STATES)} states`, `<p>The search didn't finish. Make the state space smaller (fewer workers, narrower types, a guard on counters), or run the CLI: <code>tla-zig --release ${esc(fileName)}</code>.</p>`) + stats(r, ms);
+      verdict = verdictBlock("warn", t.incompleteTitle(n(MAX_STATES)), `<p>${t.incompleteBody(esc(fileName))}</p>`);
       break;
-    case "invariant": {
+    case "invariant":
       markLine(ruleLine(r.name));
-      resultPanel.innerHTML =
-        verdictBlock("bad", `Rule <code>${esc(r.name)}</code> is broken`, `<p>The shortest run that breaks it takes ${plural(r.trace.length - 1, "step")}. Values that changed are marked.</p>`) +
-        traceHtml(r) +
-        stats(r, ms);
+      verdict = verdictBlock("bad", t.invariantTitle(esc(r.name)), `<p>${t.invariantBody(n(steps), steps)}</p>`);
+      trace = traceHtml(r);
       break;
-    }
     case "panic": {
       const { text, line } = lineOf(r.message);
       if (line) markLine(line);
-      const call = r.failedCall ? `<code>${esc(r.failedCall)}</code> panics` : "The code panics";
-      const last = r.failedCall
-        ? `<li class="bad"><p class="step"><span class="step-n">State ${r.trace.length + 1}</span> <span class="call">${esc(r.failedCall)}</span> panics: ${esc(text)}${line ? `, line ${line}` : ""}</p></li>`
-        : "";
-      resultPanel.innerHTML =
-        verdictBlock("bad", `${call}: ${esc(text)}`, `<p>${line ? `At line ${line}, after` : "After"} ${plural(Math.max(0, r.trace.length - 1), "step")}. Values that changed are marked.</p>`) +
-        traceHtml(r, last) +
-        stats(r, ms);
+      const call = r.failedCall ? esc(r.failedCall) : "";
+      verdict = verdictBlock("bad", t.panicTitle(call, esc(text)), `<p>${t.panicBody(line, n(steps), steps)}</p>`);
+      trace = traceHtml(
+        r,
+        call && `<li class="bad"><p class="step"><span class="step-n">${t.state(r.trace.length + 1)}</span> <span class="call">${call}</span> ${t.panics(esc(text), line)}</p></li>`,
+      );
       break;
     }
-    case "property": {
-      const kinds = {
-        eventually: "never happens on this run",
-        always_eventually: "stops happening on this run",
-        eventually_always: "never settles on this run",
-        leads_to: "is not followed by the second on this run",
-      };
-      const last = r.loop.stutter
-        ? `<li class="loop"><p class="step"><span class="step-n">Then</span> nothing happens again (stuttering), which no fairness rules out.</p></li>`
-        : `<li class="loop"><p class="step"><span class="step-n">Back to state ${r.loop.to}</span> <span class="call">${esc(r.loop.label)}</span>, and round again forever.</p></li>`;
-      resultPanel.innerHTML =
-        verdictBlock("bad", `Temporal property <code>${esc(r.name)}</code> ${kinds[r.kind]}`, `<p>This behavior goes on forever and respects the fairness in <code>tla_config</code>, but the property fails on it.</p>`) +
-        traceHtml(r, last) +
-        stats(r, ms);
+    case "property":
+      verdict = verdictBlock("bad", t.propertyTitle(esc(r.name), r.kind), `<p>${t.propertyBody}</p>`);
+      trace = traceHtml(
+        r,
+        r.loop.stutter
+          ? `<li class="loop"><p class="step"><span class="step-n">${t.then}</span> ${t.stutter}</p></li>`
+          : `<li class="loop"><p class="step"><span class="step-n">${t.backTo(r.loop.to)}</span> <span class="call">${esc(r.loop.label)}</span>, ${t.forever}</p></li>`,
+      );
       break;
-    }
   }
+  resultPanel.innerHTML = verdict + trace + stats(r, ms);
 }
 
 // ------------------------------------------------------------------ statechart
@@ -326,16 +323,16 @@ function prepareChart(r) {
     setChart(
       null,
       r.verdict === "incomplete" || r.distinct > r.graphLimit
-        ? `<p class="play-empty">The statechart shows up to ${n(r.graphLimit)} states, and this check found ${n(r.distinct)}. Make the model smaller to see its graph.</p>`
-        : `<p class="play-empty">No graph for this run.</p>`,
+        ? `<p class="play-empty">${t.graphTooBig(n(r.graphLimit), n(r.distinct))}</p>`
+        : `<p class="play-empty">${t.noGraph}</p>`,
     );
     return;
   }
-  const path = r.trace.map((t) => t.id);
-  const data = { graph: r.graph, vars: r.vars, path, pathLabels: r.trace.map((t) => t.label) };
+  const path = r.trace.map((st) => st.id);
+  const data = { graph: r.graph, vars: r.vars, path, pathLabels: r.trace.map((st) => st.label) };
   if (r.verdict === "invariant") data.badState = path[path.length - 1];
   if (r.verdict === "panic" && path.length && r.failedCall) {
-    data.bad = { from: path[path.length - 1], label: r.failedCall, text: `${r.failedCall} panics: ${lineOf(r.message).text}` };
+    data.bad = { from: path[path.length - 1], label: r.failedCall, text: `${r.failedCall} ${t.panics(lineOf(r.message).text)}` };
   }
   if (r.verdict === "property" && !r.loop.stutter) {
     data.loop = { from: path[path.length - 1], to: path[r.loop.to - 1], label: r.loop.label };
@@ -345,7 +342,7 @@ function prepareChart(r) {
 
 function drawChart() {
   if (!chartData || chart) return;
-  chart = renderStatechart(chartPanel, chartData);
+  chart = renderStatechart(chartPanel, { ...chartData, words: t });
 }
 
 resultPanel.addEventListener("click", (e) => {
@@ -359,12 +356,12 @@ resultPanel.addEventListener("click", (e) => {
 
 const TABS = ["result", "chart", "tla", "help"];
 function showTab(name) {
-  for (const t of TABS) {
-    $(`tab-${t}`).setAttribute("aria-selected", String(t === name));
-    $(`panel-${t}`).hidden = t !== name;
+  for (const tab of TABS) {
+    $(`tab-${tab}`).setAttribute("aria-selected", String(tab === name));
+    $(`panel-${tab}`).hidden = tab !== name;
   }
   if (name === "chart") drawChart();
 }
-for (const t of TABS) $(`tab-${t}`).addEventListener("click", () => showTab(t));
+for (const tab of TABS) $(`tab-${tab}`).addEventListener("click", () => showTab(tab));
 
 await loadFromHash();

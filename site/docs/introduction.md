@@ -45,7 +45,7 @@ tla-zig follows [TLA-ts](https://github.com/aidenybai/tla-ts) (TypeScript) and [
 
 ## Where to go next
 
-- Try it without installing anything in the [playground](site:playground/).
+- Try it without installing anything in the [playground](page:playground/).
 - [Install tla-zig](doc:installation), then [write your first model](doc:quickstart).
 - See [the bugs it found in real code](doc:bugs-found): two-phase commit and Raft from TheAlgorithms/Zig.
 - Using a coding agent? Point it at [llms.txt](site:llms.txt).

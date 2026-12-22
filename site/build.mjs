@@ -12,6 +12,7 @@ import { Marked } from "marked";
 import fs from "node:fs";
 import path from "node:path";
 import { esc, highlight } from "./assets/highlight.js";
+import { words } from "./playground/words.js";
 import { ui } from "./ui.mjs";
 
 const root = path.dirname(new URL(import.meta.url).pathname);
@@ -67,6 +68,9 @@ function render(md, { prefix, base, lang: locale, ids }) {
         const [slug, hash] = h.slice(4).split("#");
         if (!slugs.includes(slug)) throw new Error(`unknown doc link ${h}`);
         h = `${prefix}docs/${slug}/` + (hash ? `#${hash}` : "");
+      } else if (h.startsWith("page:")) {
+        // `page:path` links to a page outside the docs, in the same language.
+        h = prefix + h.slice(5);
       } else if (h.startsWith("site:")) {
         // `site:path` links to a page that has no translation.
         h = base + h.slice(5);
@@ -112,6 +116,7 @@ function readDoc(slug, lang) {
 const absoluteLinks = (md, dir) =>
   md
     .replace(/\]\(doc:([\w-]+)(#[\w-]+)?\)/g, (_, slug, hash = "") => `](${site}${dir}docs/${slug}/${hash})`)
+    .replaceAll("](page:", `](${site}${dir}`)
     .replaceAll("](site:", `](${site}`)
     .replace(/\]\(repo:([^)]*)\)/g, (_, p) => `](${repo}/${p.endsWith("/") ? "tree" : "blob"}/HEAD/${p})`);
 
@@ -173,7 +178,7 @@ function topbar({ prefix, base, lang = "en", here }, current) {
   ${logo(prefix)}
   <nav class="top-nav" aria-label="${t.siteNav}">
     <a href="${prefix}docs/"${mark("docs")}>${t.docs}</a>
-    <a href="${base}playground/"${mark("playground")}>Playground</a>
+    <a href="${prefix}playground/"${mark("playground")}>Playground</a>
     <a class="nav-bugs" href="${prefix}docs/bugs-found/"${mark("bugs")}>${t.bugsFound}</a>
     <a class="nav-llms" href="${base}llms.txt">llms.txt</a>
     <a class="nav-github" href="${repo}" rel="noopener">GitHub</a>
@@ -326,24 +331,38 @@ const examples = [
 const wasm = path.join(root, "..", "zig-out", "web", "tla-zig.wasm");
 if (!fs.existsSync(wasm)) throw new Error("zig-out/web/tla-zig.wasm is missing: run `zig build wasm` in the repository first");
 fs.copyFileSync(wasm, path.join(out, "tla-zig.wasm"));
-for (const f of ["app.js", "checker.js", "statechart.js", "translate.js", "worker.js"]) {
+for (const f of ["app.js", "checker.js", "statechart.js", "translate.js", "words.js", "worker.js"]) {
   fs.mkdirSync(path.join(out, "playground"), { recursive: true });
   fs.copyFileSync(path.join(root, "playground", f), path.join(out, "playground", f));
 }
-write(
-  "playground/index.html",
-  `${head({ title: "Playground | tla-zig", summary: "Write a Zig model and check every order of calls to it, in your browser.", base: "../" })}
+// One template for both languages: `{{key}}` is a text from ui.mjs or, when the
+// page's script shows it too, from words.js. The scripts are shared.
+const playground = fs.readFileSync(path.join(root, "playground.html"), "utf8");
+for (const lang of ["en", "vi"]) {
+  const t = ui[lang];
+  const base = lang === "en" ? "../" : "../../";
+  const at = { prefix: "../", base, lang, here: "playground/" };
+  const body = playground.replace(/\{\{(\w+)\}\}/g, (_, key) => {
+    const text = t.play[key] ?? words[lang][key];
+    if (typeof text !== "string") throw new Error(`playground.html uses {{${key}}}, which has no ${lang} text`);
+    return text;
+  });
+  const titled = examples.map((ex) => ({ ...ex, title: t.examples[ex.id] ?? ex.title }));
+  write(
+    `${lang === "en" ? "" : `${lang}/`}playground/index.html`,
+    `${head({ title: t.play.title, summary: t.play.summary, ...at })}
 <body class="playground">
-<a class="skip" href="#main">Skip to content</a>
-${topbar({ prefix: "../", base: "../" }, "playground")}
-${fs.readFileSync(path.join(root, "playground.html"), "utf8")}
-<script type="application/json" id="examples">${JSON.stringify(examples).replace(/</g, "\\u003c")}</script>
-<script src="../assets/site.js"></script>
-<script type="module" src="app.js"></script>
+<a class="skip" href="#main">${t.skip}</a>
+${topbar(at, "playground")}
+${body}
+<script type="application/json" id="examples">${JSON.stringify(titled).replace(/</g, "\\u003c")}</script>
+<script src="${base}assets/site.js"></script>
+<script type="module" src="${base}playground/app.js"></script>
 </body>
 </html>
 `,
-);
+  );
+}
 
 fs.writeFileSync(path.join(out, ".nojekyll"), "");
 console.log(`Built ${docs.length} docs pages in 2 languages into ${path.relative(process.cwd(), out) || "."}`);

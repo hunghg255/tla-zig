@@ -29,24 +29,25 @@ const clip = (s) => (s.length > MAX_CHARS ? `${s.slice(0, MAX_CHARS - 1)}…` : 
  * - pathLabels: the call that led to each of them
  * - bad: { from, label, text } when a call panicked (drawn as an extra card)
  * - loop: { from, to, label } for a temporal counterexample's loop
+ * - words: the texts of one language, from words.js
  * Returns { focus(stateId) }.
  */
-export function renderStatechart(root, { graph, vars, path = [], pathLabels = [], bad = null, loop = null, badState = null }) {
+export function renderStatechart(root, { graph, vars, path = [], pathLabels = [], bad = null, loop = null, badState = null, words }) {
   // ---------------------------------------------------------------- cards
   const nodes = graph.nodes.map((n) => ({
     ...n,
-    title: `State ${n.id + 1}`,
+    title: words.state(n.id + 1),
     lines: n.values.map((v, i) => `${vars[i]} = ${v}`),
   }));
   if (bad) {
     const from = nodes[bad.from];
-    nodes.push({ id: "bad", depth: from.depth + 1, title: "Panic", lines: wrap(bad.text, MAX_CHARS), isPanic: true });
+    nodes.push({ id: "bad", depth: from.depth + 1, title: words.chart.panic, lines: wrap(bad.text, MAX_CHARS), isPanic: true });
   }
   const byId = new Map(nodes.map((n) => [n.id, n]));
 
   let width = 0;
   for (const n of nodes) {
-    for (const l of [n.title, ...n.lines]) width = Math.max(width, textWidth(clip(l)));
+    for (const l of [n.initial ? `${n.title} (${words.chart.start})` : n.title, ...n.lines]) width = Math.max(width, textWidth(clip(l)));
   }
   const cardW = Math.ceil(width) + PAD_X * 2;
   const cardH = (n) => PAD_Y * 2 + LINE * (n.lines.length + 1);
@@ -186,7 +187,7 @@ export function renderStatechart(root, { graph, vars, path = [], pathLabels = []
       return `<g class="${cls.join(" ")}" data-id="${n.id}" transform="translate(${n.x},${n.y})" tabindex="0">
         <title>${esc([n.title, ...n.lines].join("\n"))}</title>
         <rect width="${cardW}" height="${n.h}" rx="7"/>
-        <text class="card-title" x="${PAD_X}" y="${PAD_Y + LINE - 4}">${esc(n.title)}${n.initial ? " (start)" : ""}</text>
+        <text class="card-title" x="${PAD_X}" y="${PAD_Y + LINE - 4}">${esc(n.title)}${n.initial ? ` (${words.chart.start})` : ""}</text>
         ${lines}
       </g>`;
     })
@@ -205,12 +206,12 @@ export function renderStatechart(root, { graph, vars, path = [], pathLabels = []
 
   root.innerHTML = `<div class="chart">
     <div class="chart-tools">
-      <button type="button" data-zoom="in" aria-label="Zoom in">+</button>
-      <button type="button" data-zoom="out" aria-label="Zoom out">−</button>
-      <button type="button" data-zoom="fit">Fit</button>
-      <p class="chart-legend"><span><i class="key start"></i>start</span> <span><i class="key path"></i>path to the bug</span> <span><i class="key bad"></i>where it broke</span></p>
+      <button type="button" data-zoom="in" aria-label="${words.chart.zoomIn}">+</button>
+      <button type="button" data-zoom="out" aria-label="${words.chart.zoomOut}">−</button>
+      <button type="button" data-zoom="fit">${words.chart.fit}</button>
+      <p class="chart-legend"><span><i class="key start"></i>${words.chart.start}</span> <span><i class="key path"></i>${words.chart.path}</span> <span><i class="key bad"></i>${words.chart.bad}</span></p>
     </div>
-    <svg class="chart-svg" role="img" aria-label="State graph with ${nodes.length} states">
+    <svg class="chart-svg" role="img" aria-label="${words.chart.label(nodes.length)}">
       <defs>
         ${["", "-path", "-loop", "-bad"].map((k) => `<marker id="arrow${k}" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="arrow${k}"/></marker>`).join("")}
       </defs>

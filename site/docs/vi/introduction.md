@@ -24,7 +24,7 @@ tla-zig tiếp nối [TLA-ts](https://github.com/aidenybai/tla-ts) (TypeScript) 
 
 ## Đọc gì tiếp theo
 
-- Chạy thử mà không cần cài gì trong [playground](site:playground/).
+- Chạy thử mà không cần cài gì trong [playground](page:playground/).
 - [Cài đặt tla-zig](doc:installation), rồi [viết model đầu tiên](doc:quickstart).
 - Xem [những lỗi nó tìm thấy trong code thật](doc:bugs-found): two-phase commit và Raft trong TheAlgorithms/Zig.
 - Bạn dùng coding agent? Chỉ cho nó file [llms.txt](site:llms.txt).

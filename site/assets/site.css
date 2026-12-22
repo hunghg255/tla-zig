@@ -696,3 +696,7 @@ th { font-weight: 750; border-bottom-width: 2px; }
 @media (max-width: 640px) { .chart-map { display: none; } }
 .chart-legend span { display: inline-flex; align-items: center; gap: 0.35rem; white-space: nowrap; }
 @media (max-width: 900px) { .chart-panel .chart-svg { flex: none; height: min(30rem, 65dvh); } }
+.chart-tools button { flex: none; white-space: nowrap; }
+
+/* A tab that sets its own display must still hide. */
+.play-panel[hidden] { display: none; }

@@ -41,7 +41,7 @@ Một workflow GitHub Actions build và đăng trang lên GitHub Pages khi trang
 
 ### Bản dịch ngôn ngữ
 
-Tài liệu có tiếng Anh và tiếng Việt. Trang tiếng Việt của `docs/<page>.md` là `docs/vi/<page>.md`, và chỉ chứa phần văn: dòng `[[code]]` lấy khối code tiếp theo của trang tiếng Anh. Khi thêm tiêu đề hoặc khối code vào trang tiếng Anh, hãy thêm cả vào trang tiếng Việt, nếu không build sẽ thất bại. Các từ xung quanh nội dung (menu, nút bấm) nằm trong `site/ui.mjs`.
+Tài liệu có tiếng Anh và tiếng Việt. Trang tiếng Việt của `docs/<page>.md` là `docs/vi/<page>.md`, và chỉ chứa phần văn: dòng `[[code]]` lấy khối code tiếp theo của trang tiếng Anh. Khi thêm tiêu đề hoặc khối code vào trang tiếng Anh, hãy thêm cả vào trang tiếng Việt, nếu không build sẽ thất bại. Các từ xung quanh nội dung (menu, nút bấm) nằm trong `site/ui.mjs`, còn những gì playground hiển thị khi chạy nằm trong `site/playground/words.js`.
 
 ## Playground
 
