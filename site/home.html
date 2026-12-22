@@ -1,0 +1,104 @@
+<main id="main">
+<section class="hero">
+  <div class="hero-text">
+    <h1>Find the bugs your Zig tests miss.</h1>
+    <p class="hero-lede">A test checks the one order of calls you thought of. tla-zig checks all of them: every input, every order, every interleaving of two workers. When a rule can break or your code can panic, it shows you the shortest list of calls that does it.</p>
+    <div class="install">
+      <figure class="code" data-lang="Shell"><button class="copy" type="button" aria-label="Copy code">Copy</button><pre><code><!-- code:shell -->
+git clone https://github.com/hunghg255/tla-zig
+cd tla-zig && zig build -Doptimize=ReleaseSafe
+./zig-out/bin/tla-zig examples/tickets.zig
+<!-- /code --></code></pre></figure>
+    </div>
+    <p class="hero-links"><a class="button" href="docs/quickstart/">Write your first model</a> <a class="button quiet" href="docs/">Read the docs</a></p>
+  </div>
+
+  <div class="hero-demo" aria-label="Example: two buyers race for the last ticket">
+    <figure class="code demo-code" data-lang="tickets.zig"><pre><code><!-- code:zig -->
+pub var tickets: u8 = 1;
+pub var sold: u8 = 0;
+pub var step: [2]Step = @splat(.check);
+
+/// One step of buyer `b`.
+pub fn buyer(b: u1) void {
+    switch (step[b]) {
+        .check => step[b] = if (tickets > 0) .pay else .done,
+        .pay => step[b] = .take,
+        .take => {
+            tickets -= 1;
+            sold += 1;
+            step[b] = .done;
+        },
+        .done => {},
+    }
+}
+<!-- /code --></code></pre></figure>
+
+    <ol class="trace" aria-label="The shortest run that crashes">
+      <li style="--i:0"><span class="call">start</span><span class="vals"><b>tickets</b> 1 <b>sold</b> 0 <b>step</b> check, check</span></li>
+      <li style="--i:1"><span class="call">buyer(0)</span><span class="vals"><b>tickets</b> 1 <b>sold</b> 0 <b>step</b> <mark>pay</mark>, check</span></li>
+      <li style="--i:2"><span class="call">buyer(0)</span><span class="vals"><b>tickets</b> 1 <b>sold</b> 0 <b>step</b> <mark>take</mark>, check</span></li>
+      <li style="--i:3"><span class="call">buyer(1)</span><span class="vals"><b>tickets</b> 1 <b>sold</b> 0 <b>step</b> take, <mark>pay</mark></span></li>
+      <li style="--i:4"><span class="call">buyer(0)</span><span class="vals"><b>tickets</b> <mark>0</mark> <b>sold</b> <mark>1</mark> <b>step</b> <mark>done</mark>, pay</span></li>
+      <li style="--i:5"><span class="call">buyer(1)</span><span class="vals"><b>tickets</b> 0 <b>sold</b> 1 <b>step</b> done, <mark>take</mark></span></li>
+      <li style="--i:6" class="bad"><span class="call">buyer(1)</span><span class="vals">panics: integer overflow at <code>tickets -= 1</code>, tickets.zig:23</span></li>
+    </ol>
+    <p class="demo-note">Both buyers saw one ticket left. In Zig, selling it twice is a crash: <code>tickets -= 1</code> overflows a <code>u8</code>. tla-zig found this run among 16 states in a fraction of a second.</p>
+  </div>
+</section>
+
+<section class="band how">
+  <h2>How it works</h2>
+  <ol class="steps">
+    <li><h3>Write a model</h3><p>A plain Zig file. <code>pub var</code>s are the state, <code>pub fn</code>s that return <code>void</code> are the actions, <code>pub fn ...() bool</code> are the rules. It can import your real code.</p></li>
+    <li><h3>Run tla-zig</h3><p>It calls every action with every value of its parameters, from every state it reaches, breadth first, and checks every rule in every state.</p></li>
+    <li><h3>Get the steps</h3><p>The first broken rule or panic comes with the shortest sequence of calls that causes it, and the line where Zig's safety check fired.</p></li>
+  </ol>
+</section>
+
+<section class="band engines">
+  <h2>Your real Zig, or TLA+, or both</h2>
+  <p class="band-lede">The native engine runs your code as it is, so Zig's own checks (overflow, bounds, <code>unreachable</code>, <code>.?</code> on null) are found exactly as they happen in a Debug build. The TLC engine translates the same file to TLA+ and runs the official model checker. With <code>--engine both</code>, the two must agree on the verdict, the number of states and the length of the counterexample.</p>
+  <figure class="code" data-lang="Output"><pre><code><!-- code:text -->
+$ tla-zig --engine both examples/bank.zig
+Error: withdraw(3) panicked: integer overflow
+State 1: <Initial predicate>
+  balance = 3
+State 2: <withdraw(1)>
+  balance = 2
+State 3: <withdraw(3)> panics: integer overflow
+TLC on the TLA+ translation:
+Error: The first argument of Assert evaluated to FALSE; the second argument was:
+"integer overflow (bank.zig:7)"
+Both engines agree: the code panics, after 2 states.
+<!-- /code --></code></pre></figure>
+</section>
+
+<section class="band bugs">
+  <h2>Bugs found in real code</h2>
+  <p class="band-lede">Files from <a href="https://github.com/TheAlgorithms/Zig" rel="noopener">TheAlgorithms/Zig</a>, checked unmodified. The harness only lets the network do what networks do: deliver a message late, or twice.</p>
+  <ul class="bug-list">
+    <li><h3>A late vote crashes the coordinator</h3><p>Two-phase commit. A vote that arrives after the coordinator timed out and aborted trips <code>assert(self.state == .preparing)</code>.</p><p class="steps-n">4 steps</p></li>
+    <li><h3>A missing vote is counted twice</h3><p>Two-phase commit. <code>.no_response</code> is counted but the slot stays open, so a second vote pushes the count past the number of participants.</p><p class="steps-n">5 steps</p></li>
+    <li><h3>A late reply crashes the new leader</h3><p>Raft. A vote reply that reaches a node that already won trips <code>assert(self.state == .candidate)</code>.</p><p class="steps-n">3 steps</p></li>
+    <li><h3>Two leaders in the same term</h3><p>Raft, five nodes. <code>receiveVote</code> doesn't remember who voted, so a duplicated reply counts twice and election safety breaks.</p><p class="steps-n">6 steps</p></li>
+  </ul>
+  <p><a href="docs/bugs-found/">How each one was found</a></p>
+</section>
+
+<section class="band bench">
+  <h2>Fast enough to run on every commit</h2>
+  <p class="band-lede">Five dining philosophers: 227,050 distinct states, 864,331 generated. Both engines report exactly these counts. Wall time including startup, one worker.</p>
+  <dl class="bars">
+    <div style="--v:11.0"><dt>TLC 2.19 on the translation</dt><dd>11.0 s</dd></div>
+    <div style="--v:2.6"><dt>tla-zig native, Debug</dt><dd>2.6 s</dd></div>
+    <div style="--v:0.16"><dt>tla-zig native, <code>--release</code></dt><dd>0.16 s</dd></div>
+  </dl>
+</section>
+
+<section class="band agent">
+  <h2>Hand it to your coding agent</h2>
+  <p class="band-lede">Paste this into Claude Code, Cursor or any agent that can run commands.</p>
+  <figure class="code prompt" data-lang="Prompt"><button class="copy" type="button" aria-label="Copy prompt">Copy</button><pre><code>Read https://hunghg255.github.io/tla-zig/llms.txt, then use tla-zig to formally verify the Zig code in this project. Show me each violation with the steps that cause it, and ask before you change any code.</code></pre></figure>
+</section>
+</main>

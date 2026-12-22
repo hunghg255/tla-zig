@@ -2,6 +2,8 @@
 
 **Find the bugs your Zig tests miss.**
 
+Docs: https://hunghg255.github.io/tla-zig/
+
 tla-zig is formal verification for Zig. A test checks one situation you thought of. tla-zig checks all of them: every input, every order of calls, every interleaving of the steps of two workers. When a rule you wrote can break, or your code can panic, it shows you the shortest list of calls that does it.
 
 It is the Zig counterpart of [TLA-ts](https://github.com/aidenybai/tla-ts) and [tla-py](https://github.com/theexperiencecompany/tla-py), built on [TLA+](https://lamport.azurewebsites.net/tla/tla.html) and its model checker TLC.

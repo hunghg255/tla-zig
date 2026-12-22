@@ -1,0 +1,67 @@
+---
+title: CLI
+summary: Every option of the tla-zig command, and what each exit status means.
+---
+
+```text
+tla-zig [options] <model.zig>
+```
+
+## Options
+
+| Option | What it does |
+| --- | --- |
+| `--engine <e>` | `native` (default) runs your real Zig code. `tlc` translates to TLA+ and runs TLC. `both` runs both and compares. See [Engines](doc:engines). |
+| `--max-states <n>` | stop after `n` distinct states. Default 1,000,000. |
+| `--release` | build the native checker with `-OReleaseSafe`: much faster on big models, shorter stack traces. |
+| `--emit-tla <dir>` | write the TLA+ module and the TLC config to `<dir>`, and stop. |
+| `--explain` | show what tla-zig found in the file, and whether it translates to TLA+, then stop. |
+| `--zig <path>` | the Zig compiler to use. Default: `zig`, or `$ZIG`. |
+| `--tlc-jar <path>` | `tla2tools.jar`. Default: `$TLA2TOOLS_JAR`. |
+| `--java <path>` | the Java executable. Default: `java`. |
+| `-h`, `--help` | show the help. |
+| `--version` | print the version. |
+
+## Exit status
+
+| Status | Meaning |
+| --- | --- |
+| 0 | no error found |
+| 1 | a rule broke, the code panicked, or a temporal property failed |
+| 2 | the search did not finish |
+| 3 | the model could not be checked, or the two engines disagree |
+
+## `--explain`
+
+```text
+$ tla-zig --explain examples/lock.zig
+lock.zig
+
+State (2):
+  holder: ?Worker = null
+  in_critical: [2]bool = .{ false, false }
+
+Actions (4):
+  acquire(w: Worker) - 2 argument lists
+  enter(w: Worker) - 2 argument lists
+  leave(w: Worker) - 2 argument lists
+  release(w: Worker) - 2 argument lists
+
+Rules checked in every state (1):
+  mutual_exclusion()
+
+TLA+ translation: ok (--engine tlc and --engine both work)
+```
+
+Use it when the header line of a run surprises you, or before `--engine both`.
+
+## Environment
+
+| Variable | Used for |
+| --- | --- |
+| `ZIG` | the Zig compiler, when `--zig` is not given |
+| `TLA2TOOLS_JAR` | `tla2tools.jar`, when `--tlc-jar` is not given |
+
+## Cache
+
+The native checker for each model is built in `~/.cache/tla-zig`. A second run of an unchanged model starts at once. The TLA+ files of the last TLC run are kept there too, and their folder is printed when TLC fails.

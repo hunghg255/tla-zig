@@ -1,0 +1,58 @@
+---
+title: What the TLA+ translation supports
+summary: The subset of Zig that tla-zig can translate to TLA+ for the TLC engine. The native engine has no such limit.
+---
+
+The native engine runs any Zig that compiles. The translation, used by `--engine tlc`, `--engine both` and `--emit-tla`, handles the subset models are usually written in. Anything else is refused with the line it is on, for example:
+
+```text
+TLA+ translation: not possible (model.zig:27: tla-zig can't translate `nodes[i + 1 ..]` yet; check this file with --engine native)
+```
+
+`tla-zig --explain model.zig` tells you whether a file translates.
+
+## Types
+
+- `bool`, integers of any width, enums (also with explicit values), optionals, fixed arrays, and structs declared in the file, in state, parameters and locals.
+- Structs become TLA+ records: `x.f`, `x.f = v`, `xs[i].f += 1`, and `.{ .f = 1 }` with default field values.
+- Type aliases such as `const Id = u32;`.
+
+## Methods
+
+- `x.method()`, `S.function()`, `self: S`, `*const S` and `*S` receivers, `const Self = @This()`, `self.*`.
+- Functions declared inside enums, such as `self.state.validate()`.
+- A `*S` method runs on a copy of the receiver that is written back when it returns, also when it returns an error.
+- Local pointers to a place: `const node = &nodes[i];`.
+
+The translation refuses a method that also reads its receiver's variable by name, and a `*S` method called in the middle of an expression. Call it in its own statement.
+
+## Control flow
+
+- `if` and `else`, including `|v|` on optionals.
+- `switch`, as a statement and as an expression, with ranges and `else`.
+- `for` over arrays and constant ranges, and `while`, unrolled up to 64 times.
+- `break`, `continue`, loop `else`.
+
+## Expressions
+
+- Arithmetic with Zig's overflow checks, wrapping (`+%`) and saturating (`+|`) operators.
+- `@as`, `@intCast`, `@truncate`, `@min`, `@max`, `@divTrunc`, `@divFloor`, `@mod`, `@rem`, `@intFromBool`, `@intFromEnum`, `@backingInt`, `@splat`.
+- `orelse`, `.?`, `std.math.maxInt` and `minInt`.
+- Struct fields set to `undefined` and filled later.
+
+## Calls and errors
+
+- Calls to functions in the file, inlined, including ones that change state.
+- `try`, `catch`, `return error.X`, `defer`, `errdefer`.
+- `std.debug.assert` (also through `const assert = std.debug.assert;`), `@panic`, `unreachable`.
+
+## Not translated yet
+
+- unions and generic types;
+- code in other files (paste it above your model to translate it);
+- slices and pointer parameters;
+- `catch |err|`, labeled blocks, recursion.
+
+## How the translation works
+
+Each function body is executed symbolically: every path through it becomes one disjunct of a TLA+ action, with the conditions that lead there as guards. Zig's safety checks become `Assert`s that carry the line they came from. Guards that can fail are written with `IF`, because TLC explores both sides of `\/` in an action and Zig doesn't. See [How it works](doc:how-it-works).
