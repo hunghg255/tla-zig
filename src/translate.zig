@@ -571,8 +571,8 @@ pub const Translator = struct {
                 // code writes it first, so any value of the type will do.
                 Sym{ .expr = try self.someValue(f.ty), .ty = f.ty }
             else
-                try self.expr(p, vn, f.ty, checks))
-            else if (f.default) |dn| blk: {
+                try self.expr(p, vn, f.ty, checks)) else if (f.default) |dn|
+            blk: {
                 var empty = Path{ .state = &.{} };
                 break :blk try self.expr(&empty, dn, f.ty, checks);
             } else return self.fail(node, "missing field `{s}` of struct `{s}`", .{ f.name, st.name });

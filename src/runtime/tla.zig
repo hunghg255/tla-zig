@@ -654,7 +654,7 @@ pub fn Checker(comptime M: type) type {
         const Buf = enum { snapshot, base, start, cur, next, scratch, view };
 
         fn buf(self: *Self, b: Buf) []i64 {
-            const i = @intFromEnum(b);
+            const i = @backingInt(b);
             return self.bufs[i * N ..][0..N];
         }
 
