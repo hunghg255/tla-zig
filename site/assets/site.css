@@ -589,3 +589,85 @@ th { font-weight: 750; border-bottom-width: 2px; }
   .play-output { min-height: 24rem; }
   .play-file { display: none; }
 }
+
+/* ------------------------------------------------------------ statechart */
+
+.chart-panel { padding: 0; overflow: hidden; display: flex; flex-direction: column; }
+.chart-panel > .play-empty, .chart-panel > .play-status { padding: 1.2rem 1.4rem; }
+.chart { position: relative; display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.chart-tools {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.5rem 1rem;
+  border-bottom: 1px solid var(--rule);
+}
+.chart-tools button {
+  min-width: 2rem;
+  height: 2rem;
+  padding: 0 0.6rem;
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  background: var(--paper);
+  color: var(--ink);
+  font: 600 0.92rem var(--sans);
+  cursor: pointer;
+}
+.chart-legend { margin: 0 0 0 auto; color: var(--muted); font-size: 0.85rem; display: flex; align-items: center; gap: 0.35rem; flex-wrap: wrap; }
+.chart-legend .key { display: inline-block; width: 0.8rem; height: 0.8rem; border-radius: 3px; border: 2px solid var(--rule); margin-left: 0.5rem; }
+.chart-legend .key.start { border-color: var(--ink); }
+.chart-legend .key.path { border-color: var(--zig); background: var(--zig-wash); }
+.chart-legend .key.bad { border-color: var(--bad); background: var(--bad-wash); }
+
+.chart-svg { flex: 1; width: 100%; min-height: 0; cursor: grab; touch-action: none; user-select: none; background: var(--raised); }
+.chart-svg.dragging { cursor: grabbing; }
+
+.card rect { fill: var(--paper); stroke: var(--rule); stroke-width: 1.5; }
+.card text { font: 12px var(--mono); fill: var(--ink); }
+.card .card-title { font: 600 12px var(--sans); fill: var(--muted); }
+.card.start rect { stroke: var(--ink); stroke-width: 2; }
+.card.path rect { stroke: var(--zig); stroke-width: 2.5; fill: color-mix(in srgb, var(--zig-wash) 55%, var(--paper)); }
+.card.bad rect { stroke: var(--bad); stroke-width: 2.5; fill: var(--bad-wash); }
+.card.bad text { fill: var(--bad); }
+.card.cut rect { stroke-dasharray: 4 3; }
+.card:focus { outline: none; }
+.card:focus rect, .card.near rect { stroke: var(--link); stroke-width: 2.5; }
+
+.edge path { fill: none; stroke: var(--muted); stroke-opacity: 0.55; stroke-width: 1.4; }
+.edge.back path { stroke-opacity: 0.28; stroke-dasharray: 3 3; }
+.edge.path path, .edge.loop path { stroke: var(--zig); stroke-opacity: 1; stroke-width: 2.5; }
+.edge.loop path { stroke-dasharray: 6 4; }
+.edge.bad path { stroke: var(--bad); stroke-opacity: 1; stroke-width: 2.5; }
+.edge-label {
+  font: 11px var(--mono);
+  fill: var(--muted);
+  text-anchor: middle;
+  dominant-baseline: middle;
+  paint-order: stroke;
+  stroke: var(--raised);
+  stroke-width: 4px;
+  stroke-linejoin: round;
+}
+.edge-label.quiet { display: none; }
+.edge.path .edge-label, .edge.loop .edge-label { fill: var(--zig-ink); font-weight: 600; }
+.edge.bad .edge-label { fill: var(--bad); font-weight: 600; }
+.arrow { fill: var(--muted); }
+.arrow-path, .arrow-loop { fill: var(--zig); }
+.arrow-bad { fill: var(--bad); }
+
+.chart-svg.focusing .card:not(.near) { opacity: 0.35; }
+.chart-svg.focusing .edge:not(.near) { opacity: 0.15; }
+.edge.near path { stroke: var(--link); stroke-opacity: 1; stroke-width: 2.2; }
+.edge.near .edge-label { display: inline; fill: var(--ink); }
+
+.play-trace button.step-n {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  cursor: pointer;
+  text-decoration: underline dotted;
+  text-underline-offset: 0.2em;
+}
+.play-trace button.step-n:hover { color: var(--link); }

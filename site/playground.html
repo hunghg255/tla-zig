@@ -22,11 +22,15 @@
   <section class="play-output" aria-label="Result">
     <div class="play-tabs" role="tablist">
       <button type="button" role="tab" id="tab-result" aria-selected="true" aria-controls="panel-result">Result</button>
+      <button type="button" role="tab" id="tab-chart" aria-selected="false" aria-controls="panel-chart">Statechart</button>
       <button type="button" role="tab" id="tab-tla" aria-selected="false" aria-controls="panel-tla">TLA+</button>
       <button type="button" role="tab" id="tab-help" aria-selected="false" aria-controls="panel-help">How it runs</button>
     </div>
     <div class="play-panel" id="panel-result" role="tabpanel" aria-labelledby="tab-result" aria-live="polite">
       <p class="play-empty">Press Run to check every order of calls to this model.</p>
+    </div>
+    <div class="play-panel chart-panel" id="panel-chart" role="tabpanel" aria-labelledby="tab-chart" hidden>
+      <p class="play-empty">Run the model to see the graph of its states.</p>
     </div>
     <div class="play-panel" id="panel-tla" role="tabpanel" aria-labelledby="tab-tla" hidden>
       <p class="play-empty">Run the model to see its TLA+ translation.</p>
@@ -40,6 +44,7 @@
         <li>One file: state, actions, rules, <code>tla_config</code>, structs and their methods.</li>
         <li>Everything listed in <a href="../docs/tla-translation/">What the TLA+ translation supports</a>.</li>
         <li>Up to 300,000 distinct states.</li>
+        <li>The <strong>Statechart</strong> tab draws every state and every call between them, for models of up to 500 states. The path to the bug is amber; hover a state to see where it leads, or click a state in the trace to find it.</li>
       </ul>
       <h2>Use the CLI for the rest</h2>
       <p>The native engine runs your real Zig, so it also checks code that imports other files or uses the standard library, and it is much faster on big models. See <a href="../docs/installation/">Installation</a>.</p>

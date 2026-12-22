@@ -247,7 +247,7 @@ const examples = [
 const wasm = path.join(root, "..", "zig-out", "web", "tla-zig.wasm");
 if (!fs.existsSync(wasm)) throw new Error("zig-out/web/tla-zig.wasm is missing: run `zig build wasm` in the repository first");
 fs.copyFileSync(wasm, path.join(out, "tla-zig.wasm"));
-for (const f of ["app.js", "checker.js", "translate.js", "worker.js"]) {
+for (const f of ["app.js", "checker.js", "statechart.js", "translate.js", "worker.js"]) {
   fs.mkdirSync(path.join(out, "playground"), { recursive: true });
   fs.copyFileSync(path.join(root, "playground", f), path.join(out, "playground", f));
 }

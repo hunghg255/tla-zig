@@ -1,6 +1,7 @@
 // The playground page: an editor, a Run button, and the result.
 import { esc, highlightTla, highlightZig } from "../assets/highlight.js";
 import { MARK_END, MARK_START } from "./checker.js";
+import { renderStatechart } from "./statechart.js";
 
 const MAX_STATES = 300_000;
 const examples = JSON.parse(document.getElementById("examples").textContent);
@@ -14,6 +15,11 @@ const picker = $("example");
 const fileLabel = $("file-name");
 const resultPanel = $("panel-result");
 const tlaPanel = $("panel-tla");
+const chartPanel = $("panel-chart");
+
+// The statechart is drawn when its tab is first shown, at its real size.
+let chartData = null;
+let chart = null;
 
 let fileName = "tickets.zig";
 let badLine = 0;
@@ -85,6 +91,7 @@ function setSource(source, name) {
   render();
   code.scrollTop = 0;
   resultPanel.innerHTML = `<p class="play-empty">Press Run to check every order of calls to this model.</p>`;
+  setChart(null, `<p class="play-empty">Run the model to see the graph of its states.</p>`);
   tlaPanel.innerHTML = `<p class="play-empty">Run the model to see its TLA+ translation.</p>`;
 }
 
@@ -166,6 +173,7 @@ function run() {
   setRunning(true);
   showTab("result");
   resultPanel.innerHTML = `<p class="play-status">Translating ${esc(fileName)}…</p>`;
+  setChart(null, `<p class="play-status">Checking…</p>`);
   worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
   const started = performance.now();
   worker.onmessage = ({ data }) => {
@@ -179,15 +187,18 @@ function run() {
         break;
       case "unsupported":
         stop();
+        setChart(null, `<p class="play-empty">No graph: the file couldn't be checked.</p>`);
         showUnsupported(data);
         break;
       case "crash":
         stop();
+        setChart(null, `<p class="play-empty">No graph: the check stopped.</p>`);
         resultPanel.innerHTML = verdictBlock("bad", "The playground can't check this file", `<p>${esc(data.message)}</p><p>Check it with the CLI: <code>tla-zig ${esc(fileName)}</code>.</p>`);
         break;
       case "result":
         stop();
         showResult(data.result, performance.now() - started);
+        prepareChart(data.result);
         break;
     }
   };
@@ -240,7 +251,7 @@ function marked(s) {
 
 function traceHtml(r, last) {
   const items = r.trace.map(
-    (st, i) => `<li><p class="step"><span class="step-n">State ${i + 1}</span> <span class="call">${esc(st.label)}</span></p>
+    (st, i) => `<li><p class="step"><button type="button" class="step-n" data-state="${st.id}" title="Show in the statechart">State ${i + 1}</button> <span class="call">${esc(st.label)}</span></p>
       <dl>${r.vars.map((v, j) => `<div><dt>${esc(v)}</dt><dd>${marked(st.values[j])}</dd></div>`).join("")}</dl></li>`,
   );
   if (last) items.push(last);
@@ -301,14 +312,59 @@ function showResult(r, ms) {
   }
 }
 
+// ------------------------------------------------------------------ statechart
+
+function setChart(data, html) {
+  chartData = data;
+  chart = null;
+  if (html !== undefined) chartPanel.innerHTML = html;
+  if (data && !chartPanel.hidden) drawChart();
+}
+
+function prepareChart(r) {
+  if (!r.graph) {
+    setChart(
+      null,
+      r.verdict === "incomplete" || r.distinct > r.graphLimit
+        ? `<p class="play-empty">The statechart shows up to ${n(r.graphLimit)} states, and this check found ${n(r.distinct)}. Make the model smaller to see its graph.</p>`
+        : `<p class="play-empty">No graph for this run.</p>`,
+    );
+    return;
+  }
+  const path = r.trace.map((t) => t.id);
+  const data = { graph: r.graph, vars: r.vars, path };
+  if (r.verdict === "invariant") data.badState = path[path.length - 1];
+  if (r.verdict === "panic" && path.length && r.failedCall) {
+    data.bad = { from: path[path.length - 1], label: r.failedCall, text: `${r.failedCall} panics: ${lineOf(r.message).text}` };
+  }
+  if (r.verdict === "property" && !r.loop.stutter) {
+    data.loop = { from: path[path.length - 1], to: path[r.loop.to - 1], label: r.loop.label };
+  }
+  setChart(data, "");
+}
+
+function drawChart() {
+  if (!chartData || chart) return;
+  chart = renderStatechart(chartPanel, chartData);
+}
+
+resultPanel.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-state]");
+  if (!b || !chartData) return;
+  showTab("chart");
+  chart?.focus(Number(b.dataset.state));
+});
+
 // ------------------------------------------------------------------ tabs
 
+const TABS = ["result", "chart", "tla", "help"];
 function showTab(name) {
-  for (const t of ["result", "tla", "help"]) {
+  for (const t of TABS) {
     $(`tab-${t}`).setAttribute("aria-selected", String(t === name));
     $(`panel-${t}`).hidden = t !== name;
   }
+  if (name === "chart") drawChart();
 }
-for (const t of ["result", "tla", "help"]) $(`tab-${t}`).addEventListener("click", () => showTab(t));
+for (const t of TABS) $(`tab-${t}`).addEventListener("click", () => showTab(t));
 
 await loadFromHash();

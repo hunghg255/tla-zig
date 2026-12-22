@@ -917,7 +917,7 @@ function update(v, path, val) {
  *   name, message, trace: [{ label, values: [string] }], loop, distinct,
  *   generated, depth, vars }.
  */
-export function check(tla, cfg, { maxStates = 200_000, onProgress } = {}) {
+export function check(tla, cfg, { maxStates = 200_000, graphLimit = 500, onProgress } = {}) {
   const m = new Model(tla, cfg);
   const nv = m.vars.length;
 
@@ -950,6 +950,8 @@ export function check(tla, cfg, { maxStates = 200_000, onProgress } = {}) {
   const via = []; // instance index that made the state, -1 for initial
   const depthOf = [];
   const edges = m.cfg.properties.length ? [] : null;
+  // The state graph for the statechart, while it stays small.
+  let graphEdges = [];
   let generated = 0;
   const cut = [];
   let cutCount = 0;
@@ -971,7 +973,13 @@ export function check(tla, cfg, { maxStates = 200_000, onProgress } = {}) {
     let depth = 0;
     for (const d of depthOf) if (d > depth) depth = d;
     // Like TLC, states outside the constraints are not counted.
-    return { vars: m.vars, distinct: states.length - cutCount, generated, depth: depth + 1, ...r };
+    const graph = graphEdges && states.length <= graphLimit
+      ? {
+          nodes: states.map((s, id) => ({ id, depth: depthOf[id], initial: via[id] < 0, cut: cut[id], values: s.map((v) => formatValue(v)) })),
+          edges: graphEdges.map(([from, to, ii]) => ({ from, to, label: instances[ii].label })),
+        }
+      : null;
+    return { vars: m.vars, distinct: states.length - cutCount, generated, depth: depth + 1, graph, graphLimit, ...r };
   };
 
   const fail = (verdict, id, extra) => {
@@ -1054,6 +1062,8 @@ export function check(tla, cfg, { maxStates = 200_000, onProgress } = {}) {
         const r = addState(n, sid, ii);
         if (r.failure) return r.failure;
         if (edges) edges[sid].push([ii, r.id]);
+        if (graphEdges && states.length <= graphLimit) graphEdges.push([sid, r.id, ii]);
+        else graphEdges = null;
         if (r.isNew) {
           queue.push(r.id);
           if (states.length - cutCount >= maxStates) return result({ verdict: "incomplete", trace: [] });
