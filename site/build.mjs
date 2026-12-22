@@ -5,6 +5,7 @@
 import { Marked } from "marked";
 import fs from "node:fs";
 import path from "node:path";
+import { esc, highlight } from "./assets/highlight.js";
 
 const root = path.dirname(new URL(import.meta.url).pathname);
 const out = path.join(root, "dist");
@@ -23,74 +24,6 @@ const groups = [
 const slugs = groups.flatMap((g) => g.slugs);
 
 // ---------------------------------------------------------------- highlight
-
-const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-
-const zigKeywords = new Set(
-  ("const var pub fn return if else switch while for break continue defer errdefer try catch orelse " +
-    "and or struct enum union error comptime inline test unreachable undefined null true false " +
-    "packed extern export noreturn anytype anyerror type void bool usingnamespace threadlocal")
-    .split(" "),
-);
-
-function highlightZig(code) {
-  const re =
-    /(\/\/[^\n]*)|("(?:[^"\\\n]|\\.)*")|('(?:[^'\\\n]|\\.)')|(@[A-Za-z_]\w*)|(\b\d[\d_]*(?:\.\d+)?\b)|(\b[ui]\d+\b|\busize\b|\bisize\b)|(\b[A-Za-z_]\w*\b)/g;
-  let html = "";
-  let last = 0;
-  for (const m of code.matchAll(re)) {
-    html += esc(code.slice(last, m.index));
-    last = m.index + m[0].length;
-    const t = esc(m[0]);
-    if (m[1]) html += `<span class="c">${t}</span>`;
-    else if (m[2] || m[3]) html += `<span class="s">${t}</span>`;
-    else if (m[4]) html += `<span class="b">${t}</span>`;
-    else if (m[5]) html += `<span class="n">${t}</span>`;
-    else if (m[6]) html += `<span class="t">${t}</span>`;
-    else if (zigKeywords.has(m[0])) html += `<span class="k">${t}</span>`;
-    else if (/^[A-Z]/.test(m[0])) html += `<span class="t">${t}</span>`;
-    else html += t;
-  }
-  return html + esc(code.slice(last));
-}
-
-// Output of tla-zig and TLC: make the shape of a trace visible.
-function highlightTrace(code) {
-  return code
-    .split("\n")
-    .map((line) => {
-      const e = esc(line);
-      if (/^\$ /.test(line)) return `<span class="cmd">${e}</span>`;
-      if (/^Error:/.test(line)) return `<span class="err">${e}</span>`;
-      if (/^Both engines agree/.test(line)) return `<span class="ok">${e}</span>`;
-      if (/^State \d+:/.test(line))
-        return e
-          .replace(/^(State \d+:)/, '<span class="st">$1</span>')
-          .replace(/(panics: .*)$/, '<span class="err">$1</span>');
-      if (/^Where it panicked:|^\s+\^$/.test(line)) return `<span class="err">${e}</span>`;
-      if (/^\s{2}\w[\w\[\].]* = /.test(line)) return e.replace(/^(\s+)([^=]+)( = )/, '$1<span class="var">$2</span>$3');
-      return e;
-    })
-    .join("\n");
-}
-
-function highlightShell(code) {
-  return code
-    .split("\n")
-    .map((l) => {
-      const i = l.indexOf("#");
-      if (i < 0) return esc(l);
-      return esc(l.slice(0, i)) + `<span class="c">${esc(l.slice(i))}</span>`;
-    })
-    .join("\n");
-}
-
-function highlight(code, lang) {
-  if (lang === "zig") return highlightZig(code);
-  if (lang === "text" || lang === "trace") return highlightTrace(code);
-  if (lang === "shell" || lang === "sh") return highlightShell(code);
-  return esc(code);
-}
 
 // ---------------------------------------------------------------- markdown
 
@@ -187,6 +120,7 @@ function topbar(prefix, current) {
   ${logo(prefix)}
   <nav class="top-nav" aria-label="Site">
     <a href="${prefix}docs/"${current === "docs" ? ' aria-current="page"' : ""}>Docs</a>
+    <a href="${prefix}playground/"${current === "playground" ? ' aria-current="page"' : ""}>Playground</a>
     <a href="${prefix}docs/bugs-found/"${current === "bugs" ? ' aria-current="page"' : ""}>Bugs found</a>
     <a href="${prefix}llms.txt">llms.txt</a>
     <a href="${repo}" rel="noopener">GitHub</a>
@@ -297,5 +231,40 @@ ${footer("/tla-zig/")}
 </html>
 `,
 );
+// The playground: the page, its scripts, the examples, and the translation
+// built to WebAssembly (`zig build wasm`).
+const examples = [
+  ["tickets", "Race for the last ticket", "examples/tickets.zig"],
+  ["bank", "Bank withdrawal", "examples/bank.zig"],
+  ["lock", "Lock released by the wrong worker", "examples/lock.zig"],
+  ["transfer", "Transfer without errdefer", "examples/transfer.zig"],
+  ["job", "A job that never finishes", "examples/job.zig"],
+  ["flap", "Message lost to a flapping server", "examples/flap.zig"],
+  ["diehard", "DieHard water jugs", "tests/tlaplus/diehard.zig"],
+  ["two_phase", "Two-phase commit (TLA+ example)", "tests/tlaplus/two_phase.zig"],
+  ["philosophers", "Five dining philosophers (227,050 states)", "examples/philosophers.zig"],
+].map(([id, title, file]) => ({ id, title, file: path.basename(file), source: fs.readFileSync(path.join(root, "..", file), "utf8") }));
+const wasm = path.join(root, "..", "zig-out", "web", "tla-zig.wasm");
+if (!fs.existsSync(wasm)) throw new Error("zig-out/web/tla-zig.wasm is missing: run `zig build wasm` in the repository first");
+fs.copyFileSync(wasm, path.join(out, "tla-zig.wasm"));
+for (const f of ["app.js", "checker.js", "translate.js", "worker.js"]) {
+  fs.mkdirSync(path.join(out, "playground"), { recursive: true });
+  fs.copyFileSync(path.join(root, "playground", f), path.join(out, "playground", f));
+}
+write(
+  "playground/index.html",
+  `${head({ title: "Playground | tla-zig", summary: "Write a Zig model and check every order of calls to it, in your browser.", prefix: "../" })}
+<body class="playground">
+<a class="skip" href="#main">Skip to content</a>
+${topbar("../", "playground")}
+${fs.readFileSync(path.join(root, "playground.html"), "utf8")}
+<script type="application/json" id="examples">${JSON.stringify(examples).replace(/</g, "\\u003c")}</script>
+<script src="../assets/site.js"></script>
+<script type="module" src="app.js"></script>
+</body>
+</html>
+`,
+);
+
 fs.writeFileSync(path.join(out, ".nojekyll"), "");
 console.log(`Built ${docs.length} docs pages into ${path.relative(process.cwd(), out) || "."}`);

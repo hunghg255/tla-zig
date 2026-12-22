@@ -3,6 +3,8 @@ title: Quickstart
 summary: Write a model of a race for the last ticket, run tla-zig, and read the run that breaks it.
 ---
 
+You can follow along in the [playground](../../playground/#example=tickets), which runs in your browser.
+
 ## 1. Write the model
 
 Two buyers want the last ticket. Each buyer checks that a ticket is left, pays, and then takes it. Those are three separate steps, and the other buyer can run between any two of them.

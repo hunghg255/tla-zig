@@ -1,0 +1,48 @@
+<main id="main" class="play">
+  <section class="play-editor" aria-label="Model">
+    <div class="play-bar">
+      <label class="play-pick">
+        <span class="sr">Example</span>
+        <select id="example"></select>
+      </label>
+      <span class="play-file" id="file-name">tickets.zig</span>
+      <span class="play-spacer"></span>
+      <button type="button" class="button quiet small" id="share">Copy link</button>
+      <button type="button" class="button small" id="run" title="Run (Ctrl+Enter)">Run</button>
+    </div>
+    <div class="editor" id="editor">
+      <div class="editor-gutter" id="gutter" aria-hidden="true"></div>
+      <div class="editor-body">
+        <pre class="editor-view" aria-hidden="true"><code id="view"></code></pre>
+        <textarea id="code" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Zig model"></textarea>
+      </div>
+    </div>
+  </section>
+
+  <section class="play-output" aria-label="Result">
+    <div class="play-tabs" role="tablist">
+      <button type="button" role="tab" id="tab-result" aria-selected="true" aria-controls="panel-result">Result</button>
+      <button type="button" role="tab" id="tab-tla" aria-selected="false" aria-controls="panel-tla">TLA+</button>
+      <button type="button" role="tab" id="tab-help" aria-selected="false" aria-controls="panel-help">How it runs</button>
+    </div>
+    <div class="play-panel" id="panel-result" role="tabpanel" aria-labelledby="tab-result" aria-live="polite">
+      <p class="play-empty">Press Run to check every order of calls to this model.</p>
+    </div>
+    <div class="play-panel" id="panel-tla" role="tabpanel" aria-labelledby="tab-tla" hidden>
+      <p class="play-empty">Run the model to see its TLA+ translation.</p>
+    </div>
+    <div class="play-panel prose" id="panel-help" role="tabpanel" aria-labelledby="tab-help" hidden>
+      <h2>What happens when you press Run</h2>
+      <p>Everything runs in your browser. tla-zig's TLA+ translation, compiled to WebAssembly, turns your Zig file into a TLA+ spec. A small checker written for that translation then visits every state, breadth first, the way TLC does.</p>
+      <p>Its answers are checked against the native engine: on every model in the tla-zig repository, both find the same verdict, the same number of distinct states, and counterexamples of the same length.</p>
+      <h2>What works here</h2>
+      <ul>
+        <li>One file: state, actions, rules, <code>tla_config</code>, structs and their methods.</li>
+        <li>Everything listed in <a href="../docs/tla-translation/">What the TLA+ translation supports</a>.</li>
+        <li>Up to 300,000 distinct states.</li>
+      </ul>
+      <h2>Use the CLI for the rest</h2>
+      <p>The native engine runs your real Zig, so it also checks code that imports other files or uses the standard library, and it is much faster on big models. See <a href="../docs/installation/">Installation</a>.</p>
+    </div>
+  </section>
+</main>

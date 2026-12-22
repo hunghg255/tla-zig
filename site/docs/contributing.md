@@ -41,13 +41,25 @@ The third column is optional. `native` means the model is checked by the native 
 
 ## The website
 
-This site is in `site/`. Pages are Markdown files in `site/docs/`, built to static HTML by `site/build.mjs`:
+This site is in `site/`. Pages are Markdown files in `site/docs/`, built to static HTML by `site/build.mjs`. The playground needs the translation built to WebAssembly first:
 
 ```shell
+zig build wasm   # writes zig-out/web/tla-zig.wasm
 cd site
 npm install
 npm run build    # writes site/dist
 npm run serve    # builds, then serves dist on localhost:4173
 ```
+
+## The playground
+
+The playground runs tla-zig's TLA+ translation, compiled to WebAssembly from `src/wasm.zig`, and checks the result with `site/playground/checker.js`, a small checker for the TLA+ that the translation writes. It is a third engine, so it is held to the same standard as the other two: `tests/playground-crosscheck.mjs` runs every model that translates and fails if the playground disagrees with the native engine on the verdict, the number of distinct states or the length of the counterexample.
+
+```shell
+zig build && zig build wasm
+node tests/playground-crosscheck.mjs
+```
+
+CI runs it on every push.
 
 A GitHub Actions workflow builds and publishes it to GitHub Pages on every push that changes `site/` or `docs/llms.txt`.
