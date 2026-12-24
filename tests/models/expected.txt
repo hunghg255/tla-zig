@@ -41,3 +41,4 @@ optional_mixed          0
 call_captures           0
 error_captures          0
 error_unhandled         1
+labeled_blocks          0
