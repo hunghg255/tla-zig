@@ -220,9 +220,9 @@ The native engine runs any Zig that compiles. The translation (used by `--engine
 - functions declared inside enums (`self.state.validate()`), type aliases (`const Id = u32;`), `const assert = std.debug.assert;`, local pointers to a place (`const node = &nodes[i];`), struct fields set to `undefined` and filled later
 - `if`/`else` (with `|v|` and `|*v|` on optionals of any of these types), `switch` (statements and expressions, ranges, `else`), `for` over arrays and constant ranges, `while` (also `while (pop()) |v|`; unrolled up to 64 times), `break`, `continue`, loop `else`
 - arithmetic with Zig's overflow checks, wrapping (`+%`) and saturating (`+|`) operators, `@as`, `@intCast`, `@truncate`, `@min`, `@max`, `@divTrunc`, `@divFloor`, `@mod`, `@rem`, `@intFromBool`, `@intFromEnum`, `@splat`, `orelse`, `.?`
-- calls to functions in the file (inlined, including ones that change state), `try`, `catch`, `return error.X`, `defer`, `errdefer`, `std.debug.assert`, `@panic`, `unreachable`, `std.math.maxInt`/`minInt`
+- calls to functions in the file (inlined, including ones that change state), `try`, `catch` and `catch |err|`, `if (f()) |v| ... else |err| ...`, `switch (err)`, `return error.X`, `defer`, `errdefer`, `std.debug.assert`, `@panic`, `unreachable`, `std.math.maxInt`/`minInt`
 
-Not translated yet: generic types, code in other files (the native engine checks it; paste the file above your model to translate it), slices, pointer parameters, `catch |err|`, labeled blocks, recursion. `tla-zig --explain file.zig` tells you whether a file translates.
+Not translated yet: generic types, code in other files (the native engine checks it; paste the file above your model to translate it), slices, pointer parameters, error unions kept in a variable, labeled blocks, recursion. `tla-zig --explain file.zig` tells you whether a file translates.
 
 ## Testing on real code
 

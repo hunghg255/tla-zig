@@ -126,7 +126,7 @@ const Binding = struct {
 /// Where a pointer points: a state variable or local, then `[i]`/`.f`.
 const Alias = struct { root: []const u8, is_state: ?usize, sel: []const []const u8, ty: Type };
 
-const Defer = struct { node: Node, err_only: bool, frame: u32 };
+const Defer = struct { node: Node, err_only: bool };
 
 const Status = enum { running, returned, errored, panicked, broke, continued };
 
@@ -137,7 +137,10 @@ const Path = struct {
     defers: std.ArrayList(Defer) = .empty,
     status: Status = .running,
     ret: ?Sym = null,
-    frame: u32 = 0,
+    /// The error, when `status` is `errored`.
+    err: ?Sym = null,
+    /// The value of the branch just run; see `Mode`.
+    val: ?Sym = null,
     /// After a method with a `*S` receiver returns: the receiver's value.
     self_out: ?Sym = null,
 
@@ -149,7 +152,8 @@ const Path = struct {
             .defers = try p.defers.clone(a),
             .status = p.status,
             .ret = p.ret,
-            .frame = p.frame,
+            .err = p.err,
+            .val = p.val,
             .self_out = p.self_out,
         };
     }
@@ -238,6 +242,7 @@ const max_loop_unroll = 64;
 /// translation takes all the memory. The native engine doesn't need it.
 const max_paths = 2048;
 const max_text = 64 * 1024 * 1024;
+const max_module = 8 * 1024 * 1024;
 const tlc_int_max: i128 = std.math.maxInt(i32);
 const tlc_int_min: i128 = -std.math.maxInt(i32);
 
@@ -261,8 +266,9 @@ pub const Translator = struct {
     diag: *Diagnostic,
     uses_null: bool = false,
     known: ?Known = null,
+    /// Translating what a `return` returns, which may be an error.
+    returning: bool = false,
     depth: u32 = 0,
-    next_frame: u32 = 1,
     ret_types: std.ArrayList(Type) = .empty,
     /// The struct whose method is being translated, so `Self` names it.
     this: ?usize = null,
@@ -544,6 +550,7 @@ pub const Translator = struct {
                 return .{ .expr = try self.print("({s})", .{s.expr}), .ty = s.ty, .int = s.int, .boolean = s.boolean };
             },
             .field_access => return self.fieldAccess(p, node, checks),
+            .error_value => return .{ .expr = try self.quote(t.tokenSlice(t.lastToken(node))), .ty = .error_value },
             // The check fails first, so the value is never used.
             .unreachable_literal => {
                 try checks.append(self.a, try self.assertText("FALSE", "reached unreachable code", node));
@@ -614,6 +621,7 @@ pub const Translator = struct {
                 self.uses_null = true;
                 var inner: Checks = .empty;
                 const r = try self.expr(p, rhs_node, l.ty.optional.*, &inner);
+                if (r.ty == .error_value) return self.fail(node, "`orelse error.X` is translated where it is returned", .{});
                 for (inner.items) |c| try checks.append(self.a, try self.print("(IF {s} # NULL THEN TRUE ELSE {s})", .{ l.expr, c }));
                 return .{ .expr = try self.print("(IF {s} = NULL THEN {s} ELSE {s})", .{ l.expr, r.expr, l.expr }), .ty = if (r.ty == .optional) r.ty else l.ty.optional.* };
             },
@@ -634,6 +642,7 @@ pub const Translator = struct {
                 const x = try self.expr(p, fi.ast.then_expr, want, &c1);
                 p.locals.shrinkRetainingCapacity(saved);
                 const y = try self.expr(p, else_node, want orelse x.ty, &c2);
+                if ((x.ty == .error_value) != (y.ty == .error_value)) return self.fail(node, "an error in one branch only is translated where it is returned", .{});
                 if (c.boolean) |b| {
                     try checks.appendSlice(self.a, if (b) c1.items else c2.items);
                     return if (b) x else y;
@@ -910,6 +919,11 @@ pub const Translator = struct {
         if (l.ty.isInt() and r.ty.isInt()) if (learned(p, l)) |x| if (learned(p, r)) |y| {
             if (alwaysCompares(t.nodeTag(node), x, y)) |b| return self.boolSym(b);
         };
+        if (isTag(l.expr) and isTag(r.expr)) {
+            const eq = std.mem.eql(u8, l.expr, r.expr);
+            if (t.nodeTag(node) == .equal_equal) return self.boolSym(eq);
+            if (t.nodeTag(node) == .bang_equal) return self.boolSym(!eq);
+        }
         if (l.boolean != null and r.boolean != null) {
             const eq = l.boolean.? == r.boolean.?;
             if (t.nodeTag(node) == .equal_equal) return self.boolSym(eq);
@@ -1104,6 +1118,7 @@ pub const Translator = struct {
         var taken: std.ArrayList([]const u8) = .empty;
         var other: ?[]const u8 = null;
         var other_checks: Checks = .empty;
+        var errors: usize = 0;
         var ty: Type = want orelse .unknown;
         for (sw.ast.cases) |case_node| {
             const case = t.fullSwitchCase(case_node).?;
@@ -1116,6 +1131,7 @@ pub const Translator = struct {
                 try p.locals.append(self.a, .{ .name = t.tokenSlice(pt), .val = try self.captured(whole, case.ast.values, case_node), .mutable = false });
             }
             const v = try self.expr(p, case.ast.target_expr, want, &inner);
+            if (v.ty == .error_value) errors += 1;
             if (ty == .unknown or ty == .comptime_int or v.ty == .optional) ty = v.ty;
             if (case.ast.values.len == 0) {
                 other_checks = inner;
@@ -1130,6 +1146,7 @@ pub const Translator = struct {
         // `else` runs only when no other prong does.
         const any = if (taken.items.len > 0) try std.mem.join(self.a, " \\/ ", taken.items) else "FALSE";
         for (other_checks.items) |c| try checks.append(self.a, try self.print("(IF {s} THEN TRUE ELSE {s})", .{ any, c }));
+        if (errors > 0 and errors < sw.ast.cases.len) return self.fail(node, "an error in some prongs only is translated where it is returned", .{});
         if (other) |o| try arms.append(self.a, try self.print("OTHER -> {s}", .{o}));
         return .{ .expr = try self.print("(CASE {s})", .{try std.mem.join(self.a, " [] ", arms.items)}), .ty = ty };
     }
@@ -1331,9 +1348,6 @@ pub const Translator = struct {
         defer _ = self.ret_types.pop();
         var p = try start.clone(self.a);
         const saved_locals = p.locals.items.len;
-        const saved_frame = p.frame;
-        p.frame = self.next_frame;
-        self.next_frame += 1;
         for (f.params, args, 0..) |param, arg, i| {
             const mutable = i == 0 and f.self_ptr;
             var v = arg;
@@ -1345,35 +1359,37 @@ pub const Translator = struct {
         defer self.this = saved_this;
         var paths: Paths = .empty;
         try paths.append(self.a, p);
+        const outer_returning = self.returning;
+        self.returning = false;
+        defer self.returning = outer_returning;
         paths = try self.block(paths, f.body);
-        paths = try self.runDefers(paths);
         for (paths.items) |*q| {
             q.self_out = if (f.self_ptr) q.locals.items[saved_locals].val else null;
             q.locals.shrinkRetainingCapacity(saved_locals);
-            q.frame = saved_frame;
             if (q.status == .running) q.status = .returned;
         }
         return paths;
     }
 
-    fn runDefers(self: *Translator, paths: Paths) Error!Paths {
+    /// Runs the defers past the first `keep`, last one first.
+    fn runDefers(self: *Translator, paths: Paths, keep: usize) Error!Paths {
         var out: Paths = .empty;
         var work = paths;
         while (work.items.len > 0) {
             var next: Paths = .empty;
             for (work.items) |*q| {
-                const d = if (q.defers.items.len > 0) q.defers.items[q.defers.items.len - 1] else null;
-                if (d == null or d.?.frame != q.frame) {
+                if (q.defers.items.len <= keep) {
                     try out.append(self.a, q.*);
                     continue;
                 }
-                _ = q.defers.pop();
-                if (d.?.err_only and q.status != .errored) {
+                const d = q.defers.pop().?;
+                if (d.err_only and q.status != .errored) {
                     try next.append(self.a, q.*);
                     continue;
                 }
                 const status = q.status;
                 const ret = q.ret;
+                const err = q.err;
                 if (status == .panicked) {
                     try out.append(self.a, q.*);
                     continue;
@@ -1381,11 +1397,12 @@ pub const Translator = struct {
                 q.status = .running;
                 var one: Paths = .empty;
                 try one.append(self.a, q.*);
-                const after = try self.stmt(one, d.?.node);
+                const after = try self.stmt(one, d.node);
                 for (after.items) |*r| {
                     if (r.status == .running) {
                         r.status = status;
                         r.ret = ret;
+                        r.err = err;
                     }
                     try next.append(self.a, r.*);
                 }
@@ -1402,8 +1419,10 @@ pub const Translator = struct {
         if (self.t.blockStatements(&buf, node)) |stmts| {
             const owned = try self.a.dupe(Node, stmts);
             var cur = paths;
+            // Defers run when their block ends, however it ends.
+            const keep = if (paths.items.len > 0) paths.items[0].defers.items.len else 0;
             for (owned) |s| cur = try self.stmt(cur, s);
-            return cur;
+            return self.runDefers(cur, keep);
         }
         return self.stmt(paths, node);
     }
@@ -1473,30 +1492,20 @@ pub const Translator = struct {
                 try self.assign(p, node, out);
             },
             .if_simple, .@"if" => {
-                const fi = t.fullIf(node).?;
-                if (fi.payload_token != null and fi.error_token != null) return self.fail(node, "`if` on an error union is not translated", .{});
-                const want: ?Type = if (fi.payload_token == null) .bool else null;
-                var conds: std.ArrayList(Valued) = .empty;
-                try self.splitValue(p, fi.ast.cond_expr, want, &conds);
-                for (conds.items) |c| {
-                    if (c.path.status != .running) {
-                        try out.append(self.a, c.path);
-                        continue;
-                    }
-                    try self.ifBranches(c.path, c.val, fi, node, out);
-                }
+                try self.ifNode(p, node, .statement, out);
             },
-            .@"switch", .switch_comma => try self.switchStmt(p, node, out),
+            .@"switch", .switch_comma => try self.switchNode(p, node, .statement, out),
             .@"return" => {
                 if (t.nodeData(node).opt_node.unwrap()) |v| {
-                    if (t.nodeTag(v) == .error_value) {
-                        p.status = .errored;
-                        try out.append(self.a, p);
-                        return;
-                    }
                     var results: std.ArrayList(Valued) = .empty;
+                    self.returning = true;
+                    defer self.returning = false;
                     try self.valueOf(p, v, self.currentRet(), &results);
                     for (results.items) |*r| {
+                        if (r.path.status == .running and r.val.ty == .error_value) {
+                            r.path.status = .errored;
+                            r.path.err = r.val;
+                        }
                         if (r.path.status == .running) {
                             r.path.status = .returned;
                             r.path.ret = r.val;
@@ -1515,9 +1524,7 @@ pub const Translator = struct {
             },
             .@"defer", .@"errdefer" => {
                 const body = t.nodeData(node).node;
-                if (t.nodeTag(node) == .@"errdefer" and t.tokenTag(t.nodeMainToken(node) + 1) == .pipe)
-                    return self.fail(node, "`errdefer |err|` is not translated", .{});
-                try p.defers.append(self.a, .{ .node = body, .err_only = t.nodeTag(node) == .@"errdefer", .frame = p.frame });
+                try p.defers.append(self.a, .{ .node = body, .err_only = t.nodeTag(node) == .@"errdefer" });
                 try out.append(self.a, p);
             },
             .@"break", .@"continue" => {
@@ -1536,21 +1543,7 @@ pub const Translator = struct {
                 for (results.items) |r| try out.append(self.a, r.path);
             },
             .@"catch" => {
-                const lhs, const rhs = t.nodeData(node).node_and_node;
-                const target = self.callTarget(&p, lhs) orelse return self.fail(node, "`catch` is only translated on calls to functions in this file", .{});
-                if (t.tokenTag(t.nodeMainToken(node) + 1) == .pipe) return self.fail(node, "`catch |err|` is not translated", .{});
-                var results: std.ArrayList(Valued) = .empty;
-                try self.callStmt(p, lhs, target, &results);
-                for (results.items) |r| {
-                    var q = r.path;
-                    if (q.status == .errored) {
-                        q.status = .running;
-                        const after = try self.stmt(try self.single(q), rhs);
-                        try out.appendSlice(self.a, after.items);
-                    } else {
-                        try out.append(self.a, q);
-                    }
-                }
+                try self.catchNode(p, node, .statement, out);
             },
             .call_one, .call_one_comma, .call, .call_comma => {
                 if (self.isStdCall(node, "std.debug.assert")) |args| {
@@ -1592,29 +1585,140 @@ pub const Translator = struct {
     }
 
     /// Both branches of `if` on path `p`, where the condition is `value`.
-    fn ifBranches(self: *Translator, p_in: Path, value: Sym, fi: Ast.full.If, node: Node, out: *Paths) Error!void {
+    fn ifBranches(self: *Translator, p_in: Path, value: Sym, fi: Ast.full.If, node: Node, mode: Mode, out: *Paths) Error!void {
         var p = p_in;
         const cond = if (fi.payload_token != null) try self.notNull(value, node) else value;
         const capture: ?Binding = if (fi.payload_token) |pt| try self.optionalCapture(&p, value, pt, fi.ast.cond_expr) else null;
-        const saved = p.locals.items.len;
         if (cond.boolean orelse true) {
             var q = if (cond.boolean == null) try p.clone(self.a) else p;
             if (cond.boolean == null) try q.conds.append(self.a, cond.expr);
-            if (capture) |c| try q.locals.append(self.a, c);
-            const r = try self.block(try self.single(q), fi.ast.then_expr);
-            try self.leaveScope(r, saved, out);
+            try self.branch(q, fi.ast.then_expr, capture, mode, out);
         }
         if (!(cond.boolean orelse false)) {
             if (cond.boolean == null) try p.conds.append(self.a, try self.print("~({s})", .{cond.expr}));
             const e = fi.ast.else_expr.unwrap() orelse return out.append(self.a, p);
-            const r = try self.block(try self.single(p), e);
-            try self.leaveScope(r, saved, out);
+            try self.branch(p, e, null, mode, out);
         }
     }
 
-    fn leaveScope(self: *Translator, paths: Paths, saved: usize, out: *Paths) !void {
-        for (paths.items) |*x| x.locals.shrinkRetainingCapacity(@min(saved, x.locals.items.len));
-        try out.appendSlice(self.a, paths.items);
+    /// What a branch is for: to run, or to give a value of a type.
+    const Mode = union(enum) { statement, value: ?Type };
+
+    /// Runs one branch of an `if`, `switch` or `catch`, with its capture. In
+    /// value mode, `Path.val` holds the value on each path that goes on.
+    fn branch(self: *Translator, p_in: Path, node: Node, capture: ?Binding, mode: Mode, out: *Paths) Error!void {
+        const t = self.t;
+        var p = p_in;
+        const saved = p.locals.items.len;
+        if (capture) |c| try p.locals.append(self.a, c);
+        const from = out.items.len;
+        var buf: [2]Node = undefined;
+        if (mode == .value and !self.leaves(node) and t.blockStatements(&buf, node) == null) {
+            var vals: std.ArrayList(Valued) = .empty;
+            try self.valueOf(p, node, mode.value, &vals);
+            for (vals.items) |v| {
+                var q = v.path;
+                q.val = v.val;
+                try out.append(self.a, q);
+            }
+        } else {
+            const r = try self.block(try self.single(p), node);
+            for (r.items) |q_in| {
+                var q = q_in;
+                q.val = .{ .expr = "<void>", .ty = .void };
+                try out.append(self.a, q);
+            }
+        }
+        for (out.items[from..]) |*q| q.locals.shrinkRetainingCapacity(@min(saved, q.locals.items.len));
+    }
+
+    /// Whether running `node` never goes on to what follows it.
+    fn leaves(self: *Translator, node: Node) bool {
+        return switch (self.t.nodeTag(node)) {
+            .@"return", .unreachable_literal, .@"break", .@"continue" => true,
+            .builtin_call_two, .builtin_call_two_comma => std.mem.eql(u8, self.tok(node), "@panic"),
+            else => false,
+        };
+    }
+
+    fn ifNode(self: *Translator, p: Path, node: Node, mode: Mode, out: *Paths) Error!void {
+        const t = self.t;
+        const fi = t.fullIf(node).?;
+        if (fi.error_token) |et| {
+            // `if (f()) |v| ... else |err| ...`
+            var results: std.ArrayList(Valued) = .empty;
+            try self.fallible(p, fi.ast.cond_expr, node, &results);
+            for (results.items) |r| {
+                var q = r.path;
+                if (q.status == .errored) {
+                    q.status = .running;
+                    const b: Binding = .{ .name = t.tokenSlice(et), .val = q.err.?, .mutable = false };
+                    try self.branch(q, fi.ast.else_expr.unwrap().?, b, mode, out);
+                } else if (q.status == .running) {
+                    var b: ?Binding = null;
+                    if (fi.payload_token) |pt| {
+                        if (t.tokenTag(pt) == .asterisk) return self.fail(node, "a `|*v|` capture of a returned value is not translated", .{});
+                        b = .{ .name = t.tokenSlice(pt), .val = r.val, .mutable = false };
+                    }
+                    try self.branch(q, fi.ast.then_expr, b, mode, out);
+                } else try out.append(self.a, q);
+            }
+            return;
+        }
+        var conds: std.ArrayList(Valued) = .empty;
+        try self.splitValue(p, fi.ast.cond_expr, if (fi.payload_token == null) .bool else null, &conds);
+        for (conds.items) |c| {
+            if (c.path.status == .running)
+                try self.ifBranches(c.path, c.val, fi, node, mode, out)
+            else
+                try out.append(self.a, c.path);
+        }
+    }
+
+    /// `f() catch rhs`, `f() catch |err| rhs`.
+    fn catchNode(self: *Translator, p: Path, node: Node, mode: Mode, out: *Paths) Error!void {
+        const t = self.t;
+        const lhs, const rhs = t.nodeData(node).node_and_node;
+        const after = t.nodeMainToken(node) + 1;
+        var results: std.ArrayList(Valued) = .empty;
+        try self.fallible(p, lhs, node, &results);
+        for (results.items) |r| {
+            var q = r.path;
+            if (q.status == .errored) {
+                q.status = .running;
+                if (t.nodeTag(rhs) == .unreachable_literal and isTag(q.err.?.expr)) {
+                    const e = q.err.?.expr;
+                    const msg = try self.print("attempt to unwrap error: {s}", .{e[1 .. e.len - 1]});
+                    try q.conds.append(self.a, try self.assertText("FALSE", msg, node));
+                    q.status = .panicked;
+                    try out.append(self.a, q);
+                    continue;
+                }
+                const b: ?Binding = if (t.tokenTag(after) == .pipe) .{ .name = t.tokenSlice(after + 1), .val = q.err.?, .mutable = false } else null;
+                try self.branch(q, rhs, b, mode, out);
+            } else {
+                if (mode == .value and q.status == .running) q.val = try self.coerce(r.val, mode.value);
+                try out.append(self.a, q);
+            }
+        }
+    }
+
+    /// The call `node`, with the paths where it returns an error `errored`.
+    fn fallible(self: *Translator, p_in: Path, node_in: Node, whole: Node, out: *std.ArrayList(Valued)) Error!void {
+        var p = p_in;
+        var node = node_in;
+        while (self.t.nodeTag(node) == .grouped_expression) node = self.t.nodeData(node).node_and_token[0];
+        const target = self.callTarget(&p, node) orelse
+            return self.fail(whole, "errors are only translated from calls to functions in this file", .{});
+        try self.callStmt(p, node, target, out);
+    }
+
+    /// Outside `return`, `try`, `catch` and `if ... else |err|`, a call that
+    /// can fail gives an error union, which has no value here.
+    fn noErrorUnion(self: *Translator, target: Target, node: Node) Error!void {
+        const f = self.m.fns[target.f];
+        if (f.ret_error and !self.returning)
+            return self.fail(node, "handle the error of `{s}` where it is called, with `try`, `catch` or `if ... else |err|`", .{f.name});
     }
 
     /// `|v|` or `|*v|` on the optional `opt`, the value of `node`.
@@ -1632,15 +1736,17 @@ pub const Translator = struct {
         return b;
     }
 
-    /// Whether `node` calls a function that may change state, or uses `try`.
+    /// Whether `node` calls a function that may change state or fail, or may
+    /// leave the normal flow.
     fn hasEffect(self: *Translator, node: Node) bool {
         const t = self.t;
         var i = t.firstToken(node);
         while (i <= t.lastToken(node)) : (i += 1) switch (t.tokenTag(i)) {
-            .keyword_try => return true,
+            .keyword_try, .keyword_catch, .keyword_return, .keyword_error, .keyword_break, .keyword_continue => return true,
+            .builtin => if (std.mem.eql(u8, t.tokenSlice(i), "@panic")) return true,
             .identifier => if (t.tokenTag(i + 1) == .l_paren) {
                 for (self.m.fns, 0..) |f, fi| {
-                    if (std.mem.eql(u8, f.name, t.tokenSlice(i)) and (f.self_ptr or self.changesState(fi))) return true;
+                    if (std.mem.eql(u8, f.name, t.tokenSlice(i)) and (f.self_ptr or f.ret_error or self.changesState(fi))) return true;
                 }
             },
             else => {},
@@ -1667,11 +1773,51 @@ pub const Translator = struct {
             .grouped_expression => return self.splitValue(p, t.nodeData(node).node_and_token[0], want, out),
             .@"try" => return self.valueOf(p, node, want, out),
             .call_one, .call_one_comma, .call, .call_comma => if (self.callTarget(&p, node)) |target| {
+                try self.noErrorUnion(target, node);
                 const from = out.items.len;
                 try self.callStmt(p, node, target, out);
                 for (out.items[from..]) |*v| if (v.path.status == .running) {
                     v.val = try self.coerce(v.val, want);
                 };
+                return;
+            },
+            .if_simple, .@"if", .@"switch", .switch_comma, .@"catch" => {
+                var paths: Paths = .empty;
+                const mode: Mode = .{ .value = want };
+                switch (t.nodeTag(node)) {
+                    .if_simple, .@"if" => try self.ifNode(p, node, mode, &paths),
+                    .@"catch" => try self.catchNode(p, node, mode, &paths),
+                    else => try self.switchNode(p, node, mode, &paths),
+                }
+                for (paths.items) |q| try out.append(self.a, .{ .path = q, .val = q.val orelse .{ .expr = "<none>", .ty = .unknown } });
+                return;
+            },
+            .@"orelse" => {
+                const lhs_node, const rhs_node = t.nodeData(node).node_and_node;
+                var opts: std.ArrayList(Valued) = .empty;
+                try self.splitValue(p, lhs_node, null, &opts);
+                for (opts.items) |*o| {
+                    if (o.path.status != .running) {
+                        try out.append(self.a, o.*);
+                        continue;
+                    }
+                    const some = try self.notNull(o.val, node);
+                    const child = o.val.ty.optional.*;
+                    var none = try o.path.clone(self.a);
+                    if (some.boolean == null) try none.conds.append(self.a, try self.print("~({s})", .{some.expr}));
+                    var paths: Paths = .empty;
+                    try self.branch(none, rhs_node, null, .{ .value = want orelse child }, &paths);
+                    var ty = child;
+                    for (paths.items) |q| {
+                        if (q.val) |v| if (v.ty == .optional) {
+                            ty = v.ty;
+                        };
+                        try out.append(self.a, .{ .path = q, .val = q.val orelse .{ .expr = "<none>", .ty = .unknown } });
+                    }
+                    if (some.boolean != null) continue;
+                    try o.path.conds.append(self.a, some.expr);
+                    try out.append(self.a, .{ .path = o.path, .val = try self.coerce(.{ .expr = o.val.expr, .ty = ty, .hist = o.val.hist }, want) });
+                }
                 return;
             },
             // The right side runs only when the left side lets it.
@@ -1704,7 +1850,7 @@ pub const Translator = struct {
         const first: ?Node = switch (t.nodeTag(node)) {
             .bool_not => t.nodeData(node).node,
             .unwrap_optional, .field_access => t.nodeData(node).node_and_token[0],
-            .@"orelse", .equal_equal, .bang_equal, .less_than, .greater_than, .less_or_equal, .greater_or_equal, .add, .sub, .mul => t.nodeData(node).node_and_node[0],
+            .equal_equal, .bang_equal, .less_than, .greater_than, .less_or_equal, .greater_or_equal, .add, .sub, .mul => t.nodeData(node).node_and_node[0],
             else => null,
         };
         if (first) |f| if (self.hasEffect(f)) {
@@ -1752,6 +1898,7 @@ pub const Translator = struct {
         if (self.callTarget(&p, inner)) |target| {
             const f = self.m.fns[target.f];
             if (is_try or f.ret == .void or f.ret == .error_void or f.self_ptr or self.changesState(target.f)) {
+                if (!is_try) try self.noErrorUnion(target, node);
                 const from = out.items.len;
                 try self.callStmt(p, inner, target, out);
                 for (out.items[from..]) |*v| if (v.path.status == .running) {
@@ -1761,36 +1908,6 @@ pub const Translator = struct {
             }
         }
         if (is_try) return self.fail(node, "`try` is only translated on calls to functions in this file", .{});
-        // `x orelse return v`, `x orelse unreachable`, ...: the null case
-        // leaves the normal flow.
-        if (t.nodeTag(node) == .@"orelse") {
-            const lhs_node, const rhs_node = t.nodeData(node).node_and_node;
-            const leaves = switch (t.nodeTag(rhs_node)) {
-                .@"return", .unreachable_literal, .@"break", .@"continue" => true,
-                .builtin_call_two, .builtin_call_two_comma => std.mem.eql(u8, self.tok(rhs_node), "@panic"),
-                else => false,
-            };
-            if (leaves) {
-                var opts: std.ArrayList(Valued) = .empty;
-                try self.splitValue(p, lhs_node, null, &opts);
-                for (opts.items) |*o| {
-                    if (o.path.status != .running) {
-                        try out.append(self.a, o.*);
-                        continue;
-                    }
-                    const opt = o.val;
-                    const some = try self.notNull(opt, node);
-                    var none = try o.path.clone(self.a);
-                    if (some.boolean == null) try none.conds.append(self.a, try self.print("{s} = NULL", .{opt.expr}));
-                    const after = try self.stmt(try self.single(none), rhs_node);
-                    for (after.items) |q| try out.append(self.a, .{ .path = q, .val = .{ .expr = "<none>", .ty = .unknown } });
-                    if (some.boolean != null) continue;
-                    try o.path.conds.append(self.a, try self.print("{s} # NULL", .{opt.expr}));
-                    try out.append(self.a, .{ .path = o.path, .val = .{ .expr = opt.expr, .ty = opt.ty.optional.*, .hist = opt.hist } });
-                }
-                return;
-            }
-        }
         try self.splitValue(p, node, want, out);
     }
 
@@ -2043,21 +2160,20 @@ pub const Translator = struct {
         }
     }
 
-    fn switchStmt(self: *Translator, p_in: Path, node: Node, out: *Paths) Error!void {
+    fn switchNode(self: *Translator, p_in: Path, node: Node, mode: Mode, out: *Paths) Error!void {
         const t = self.t;
         const sw = t.fullSwitch(node).?;
         var results: std.ArrayList(Valued) = .empty;
         try self.splitValue(p_in, sw.ast.condition, null, &results);
         for (results.items) |r| {
-            if (r.path.status == .running) try self.switchProngs(r.path, r.val, sw, out) else try out.append(self.a, r.path);
+            if (r.path.status == .running) try self.switchProngs(r.path, r.val, sw, mode, out) else try out.append(self.a, r.path);
         }
     }
 
-    fn switchProngs(self: *Translator, p_in: Path, whole: Sym, sw: Ast.full.Switch, out: *Paths) Error!void {
+    fn switchProngs(self: *Translator, p_in: Path, whole: Sym, sw: Ast.full.Switch, mode: Mode, out: *Paths) Error!void {
         const t = self.t;
         var p = p_in;
         const subject = if (self.unionTag(whole.ty) != null) try self.tagOf(whole) else whole;
-        const saved = p.locals.items.len;
         var taken: std.ArrayList([]const u8) = .empty;
         var else_case: ?Node = null;
         var else_capture: ?Binding = null;
@@ -2066,7 +2182,7 @@ pub const Translator = struct {
         // Zig only compiles a switch that covers every value. When a switch
         // over a number or a bool has no `else`, its last prong is what is
         // left after the others.
-        var has_else = subject.ty == .enum_type;
+        var has_else = subject.ty == .enum_type or subject.ty == .error_value;
         for (cases.items) |c| {
             if (t.fullSwitchCase(c).?.ast.values.len == 0) has_else = true;
         }
@@ -2096,22 +2212,34 @@ pub const Translator = struct {
             var c2: Checks = .empty;
             const cond = try self.caseCond(&q, subject, case.ast.values, &c2);
             try self.addChecks(&q, c2);
+            // A known tag, such as the error a call just returned, takes one
+            // prong and no other.
+            if (try self.knownCase(&q, subject, case.ast.values)) |yes| {
+                if (yes) return self.branch(q, case.ast.target_expr, capture, mode, out);
+                continue;
+            }
             try q.conds.append(self.a, cond);
             try taken.append(self.a, cond);
-            if (capture) |b| try q.locals.append(self.a, b);
-            const r = try self.block(try self.single(q), case.ast.target_expr);
-            for (r.items) |*x| x.locals.shrinkRetainingCapacity(@min(saved, x.locals.items.len));
-            try out.appendSlice(self.a, r.items);
+            try self.branch(q, case.ast.target_expr, capture, mode, out);
         }
         if (else_case) |e| {
             var q = p;
             for (taken.items) |c| try q.conds.append(self.a, try self.print("~{s}", .{c}));
-            if (else_capture) |b| try q.locals.append(self.a, b);
-            const r = try self.block(try self.single(q), e);
-            for (r.items) |*x| x.locals.shrinkRetainingCapacity(@min(saved, x.locals.items.len));
-            try out.appendSlice(self.a, r.items);
+            try self.branch(q, e, else_capture, mode, out);
         }
         // Otherwise an exhaustive switch over an enum: nothing else can happen.
+    }
+
+    /// Whether `subject` is one of `values`, when it is a known tag.
+    fn knownCase(self: *Translator, p: *Path, subject: Sym, values: []const Node) Error!?bool {
+        if (!isTag(subject.expr)) return null;
+        for (values) |v| {
+            var checks: Checks = .empty;
+            const x = try self.expr(p, v, subject.ty, &checks);
+            if (!isTag(x.expr)) return null;
+            if (std.mem.eql(u8, x.expr, subject.expr)) return true;
+        }
+        return false;
     }
 
     fn loopBody(self: *Translator, paths: Paths, body: Node, done: *Paths) Error!Paths {
@@ -2478,6 +2606,11 @@ pub const Translator = struct {
         for (prop_names.items) |n| try w.line(self, &c, "PROPERTY {s}", .{n});
         try w.line(self, &c, "CHECK_DEADLOCK FALSE", .{});
 
+        // TLC takes minutes to read a file larger than this, or fails.
+        if (b.items.len > max_module) {
+            self.diag.message = "this code is too large to write out as TLA+";
+            return error.Unsupported;
+        }
         return .{ .module_name = module_name, .tla = b.items, .cfg = c.items, .maybe_rules = maybe_rules.items };
     }
 };
@@ -2487,6 +2620,11 @@ pub const Translator = struct {
 fn mayFail(e: []const u8) bool {
     return std.mem.indexOfAny(u8, e, "[%") != null or std.mem.indexOf(u8, e, "Assert(") != null or
         std.mem.indexOf(u8, e, "\\div") != null;
+}
+
+/// Whether `e` is one string, the name of an enum field or an error.
+fn isTag(e: []const u8) bool {
+    return e.len > 1 and e[0] == '"' and std.mem.indexOfScalarPos(u8, e, 1, '"') == e.len - 1;
 }
 
 fn contains(list: []const []const u8, n: []const u8) bool {

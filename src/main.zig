@@ -314,6 +314,7 @@ fn typeName(a: Allocator, m: *const model.Model, t: model.Type) ![]const u8 {
         .array => |arr| std.fmt.allocPrint(a, "[{d}]{s}", .{ arr.len, try typeName(a, m, arr.child.*) }),
         .void => "void",
         .error_void => "!void",
+        .error_value => "anyerror",
         .unknown => "?",
         .native_only => |n| n,
     };

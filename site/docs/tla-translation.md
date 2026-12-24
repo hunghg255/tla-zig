@@ -47,7 +47,8 @@ The translation refuses a method that also reads its receiver's variable by name
 ## Calls and errors
 
 - Calls to functions in the file, inlined, including ones that change state.
-- `try`, `catch`, `return error.X`, `defer`, `errdefer`.
+- `try`, `catch`, `catch |err|`, `if (f()) |v| ... else |err| ...`, `switch (err)`, `err == error.X`, `return error.X`, `return err`, `defer`, `errdefer`.
+- An `if`, `switch`, `catch` or `orelse` whose branches give a value or leave, as in `const v = pop() catch |err| switch (err) { error.Empty => return, else => 0 };`.
 - `std.debug.assert` (also through `const assert = std.debug.assert;`), `@panic`, `unreachable`.
 
 ## Not translated yet
@@ -55,7 +56,8 @@ The translation refuses a method that also reads its receiver's variable by name
 - generic types, and unions without a tag;
 - code in other files (paste it above your model to translate it);
 - slices, pointer parameters, and an optional of an optional;
-- `catch |err|`, labeled blocks, recursion.
+- an error union kept in a variable (`const r = f();`, then `r catch ...`), an error as an argument, and `while ... else |err|`;
+- labeled blocks, recursion.
 
 ## How the translation works
 

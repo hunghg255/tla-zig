@@ -39,3 +39,5 @@ optional_struct         0
 optional_null           1
 optional_mixed          0
 call_captures           0
+error_captures          0
+error_unhandled         1

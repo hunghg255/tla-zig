@@ -17,6 +17,8 @@ pub const Type = union(enum) {
     void,
     /// `!void`, `E!void`
     error_void,
+    /// `error.Full`, or the `err` of `catch |err|`.
+    error_value,
     /// A type the translation can't name; only fine where its value is unused.
     unknown,
     /// A struct or tagged union in the model file: an index into
@@ -31,7 +33,7 @@ pub const Type = union(enum) {
 
     pub fn eql(a: Type, b: Type) bool {
         return switch (a) {
-            .bool, .comptime_int, .void, .error_void, .unknown => std.meta.activeTag(a) == std.meta.activeTag(b),
+            .bool, .comptime_int, .void, .error_void, .error_value, .unknown => std.meta.activeTag(a) == std.meta.activeTag(b),
             .native_only => |n| b == .native_only and std.mem.eql(u8, n, b.native_only),
             .int => |i| b == .int and b.int.signed == i.signed and b.int.bits == i.bits,
             .enum_type => |e| b == .enum_type and b.enum_type == e,

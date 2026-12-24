@@ -46,6 +46,8 @@ expect 1 ../models/value_actions.zig -- "State 3: <tryAcquire(1) returned false>
 expect 0 --explain skipped.zig -- "is_free(w: u1) - 2 argument lists" "Never called (3)" "TLA+ translation: ok"
 expect 3 union_untagged.zig -- "has no tag, so its active field is unknown"
 expect 3 --engine tlc union_untagged.zig -- "handle state of type"
+expect 0 error_union_local.zig -- "4 distinct states"
+expect 3 --engine tlc error_union_local.zig -- "handle the error of"
 expect 0 many_paths.zig -- "4 distinct states" "No error has been found."
 expect 3 --engine tlc many_paths.zig -- "too many paths"
 expect 3 property_changes_state.zig -- "Error: Rule done changes the state."

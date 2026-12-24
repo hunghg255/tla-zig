@@ -45,7 +45,8 @@ Bản dịch từ chối method vừa đọc biến của receiver bằng tên, 
 ## Lời gọi và error
 
 - Lời gọi tới hàm trong file, được inline, kể cả hàm thay đổi trạng thái.
-- `try`, `catch`, `return error.X`, `defer`, `errdefer`.
+- `try`, `catch`, `catch |err|`, `if (f()) |v| ... else |err| ...`, `switch (err)`, `err == error.X`, `return error.X`, `return err`, `defer`, `errdefer`.
+- `if`, `switch`, `catch` hoặc `orelse` mà mỗi nhánh cho một giá trị hoặc thoát ra, như `const v = pop() catch |err| switch (err) { error.Empty => return, else => 0 };`.
 - `std.debug.assert` (kể cả qua `const assert = std.debug.assert;`), `@panic`, `unreachable`.
 
 ## Chưa dịch được
@@ -53,7 +54,8 @@ Bản dịch từ chối method vừa đọc biến của receiver bằng tên, 
 - kiểu generic, và union không có tag;
 - code ở file khác (dán nó lên trên model để dịch);
 - slice, tham số con trỏ, và optional của optional;
-- `catch |err|`, block có nhãn, đệ quy.
+- error union được giữ trong biến (`const r = f();` rồi `r catch ...`), error dùng làm tham số, và `while ... else |err|`;
+- block có nhãn, đệ quy.
 
 ## Bản dịch hoạt động thế nào
 
