@@ -11,7 +11,7 @@ Rule là một `pub fn` không tham số và trả về `bool`. tla-zig kiểm t
 
 [[code]]
 
-Rule chỉ nên đọc trạng thái. Nó có thể gọi hàm phụ và dùng vòng lặp:
+Rule chỉ được đọc trạng thái. Rule nào thay đổi trạng thái sẽ làm việc kiểm tra dừng với mã 3: nhiều khả năng đó là một action như `pub fn tryStart() bool`, và nên được gọi từ một `pub fn` trả về `void`. Rule có thể gọi hàm phụ và dùng vòng lặp:
 
 [[code]]
 
@@ -27,6 +27,8 @@ Bạn không cần viết rule cho những gì Zig đã tự kiểm tra. Mọi s
 - `@panic("...")`
 - `.?` trên `null`
 - chia cho 0
+
+Segmentation fault, ví dụ do đệ quy vô tận, cũng được báo như vậy. Lời gọi không trả về trong 10 giây cũng thế (xem [`--call-timeout`](doc:cli#options)).
 
 [[code]]
 

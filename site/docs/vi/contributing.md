@@ -14,6 +14,7 @@ Khi đã đặt `TLA2TOOLS_JAR`, `check-models.sh` chạy mọi model trên cả
 | Thư mục | Nội dung |
 | --- | --- |
 | `examples/` | các ví dụ trong tài liệu |
+| `tests/cli/` | lệnh in ra những gì và mã thoát của nó |
 | `tests/models/` | mỗi tính năng một model, nhiều model có lỗi cài sẵn |
 | `tests/tlaplus/` | bản chuyển sang Zig của các spec từ tlaplus/Examples, kèm số liệu của TLC trên bản gốc |
 | `tests/realworld/` | code thật, chép nguyên bản, cùng các harness |

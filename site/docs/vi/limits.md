@@ -31,6 +31,7 @@ Mọi trạng thái khác nhau đều được lưu, nên bộ nhớ tăng theo 
 
 - Một thread worker. TLC có thể dùng nhiều hơn, nhưng với phần lớn model engine native vẫn nhanh hơn.
 - Code được gọi từ action chạy thật: đừng làm I/O, cấp phát mà không giải phóng, hay đọc đồng hồ trong model. Hãy truyền thời gian vào làm tham số.
+- Chỉ các `pub var` của file model là trạng thái. Một `var` nằm trong struct hoặc trong file được import không được khôi phục giữa các lời gọi, nên giá trị của nó phụ thuộc thứ tự tìm kiếm. Hãy giữ phần đó trong model rồi truyền vào.
 - Trạng thái phải là dữ liệu thuần. Con trỏ và slice trong trạng thái không được hỗ trợ.
 
 ## Bản dịch TLA+
@@ -41,4 +42,3 @@ Chỉ một file, và chỉ phần được liệt kê trong [Bản dịch TLA+ 
 
 - Rút gọn đối xứng (coi các worker là thay thế được cho nhau).
 - Tìm kiếm song song trong engine native.
-- Kiểm tra nhiều model trong một lần chạy.

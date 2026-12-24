@@ -22,6 +22,10 @@ jobs:
       - run: zig build test
       - name: The playground's engine agrees with the native engine
         run: zig build wasm && node tests/playground-crosscheck.mjs
+      - name: What the command says, and its exit status
+        run: ./tests/cli/check.sh
+        env:
+          TLA2TOOLS_JAR: ${{ runner.temp }}/tla2tools.jar
       - name: Check every model on both engines
         run: ./tests/check-models.sh
         env:

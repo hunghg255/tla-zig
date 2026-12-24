@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Checks what the command says and its exit status, for models that a plain
+# pass or fail doesn't describe. With TLA2TOOLS_JAR set, also on TLC.
+set -u
+cd "$(dirname "$0")"
+bin=../../zig-out/bin/tla-zig
+jobs=()
+
+# expect <status> <arguments> -- <text that must appear>...
+expect() {
+  local want=$1 args=() out got
+  shift
+  while [ "$1" != -- ]; do args+=("$1"); shift; done
+  shift
+  out=$("$bin" "${args[@]}" 2>&1)
+  got=$?
+  local ok=1 text
+  [ "$got" = "$want" ] || { echo "FAIL ${args[*]}: exit $got, want $want"; ok=0; }
+  for text in "$@"; do
+    grep -qF -- "$text" <<<"$out" || { echo "FAIL ${args[*]}: doesn't say: $text"; ok=0; }
+  done
+  if [ $ok = 1 ]; then echo "ok   ${args[*]}"; else echo "$out" | head -40; return 1; fi
+}
+
+# Groups run at the same time. Runs of one model share its build folder, so
+# they stay in one group.
+group() {
+  local commands
+  commands=$(cat) # read now: a background job has no stdin
+  (
+    bad=0
+    while read -r line; do eval "$line" </dev/null || bad=1; done <<<"$commands"
+    exit $bad
+  ) &
+  jobs+=($!)
+}
+
+group <<'END'
+expect 0 skipped.zig -- "never calls try_acquire (skipped.zig:5): it returns \`bool\`, but a rule takes no parameters" "never calls first (skipped.zig:10): it returns a value" "never calls set (skipped.zig:14): it is generic" "Note: release never changed the state"
+expect 1 skipped.zig ../models/lost_update.zig rule_changes_state.zig -- "== ../models/lost_update.zig" "1 of 3 models passed." "failed: ../models/lost_update.zig"
+END
+group <<'END'
+expect 3 property_changes_state.zig -- "Error: Rule done changes the state."
+expect 1 endless_recursion.zig -- "Error: go() panicked: segmentation fault" "State 2: <go()>" "State 3: <go()> panics" "Where it panicked:"
+END
+group <<'END'
+expect 1 --call-timeout 1 endless_loop.zig -- "Error: go() did not return after 1 s" "State 1: <Initial predicate>" "State 2: <go()>" "State 3: <go()> does not return"
+[ -z "${TLA2TOOLS_JAR:-}" ] || expect 1 --engine both --call-timeout 1 endless_loop.zig -- "Both engines agree: the code panics, after 2 states."
+END
+group <<'END'
+expect 0 deadlock.zig -- "No error has been found."
+expect 1 --deadlock deadlock.zig -- "Error: Deadlock reached" "State 3: <step("
+[ -z "${TLA2TOOLS_JAR:-}" ] || expect 0 --engine both deadlock.zig -- "Both engines agree: no error"
+[ -z "${TLA2TOOLS_JAR:-}" ] || expect 1 --engine both --deadlock deadlock.zig -- "Both engines agree: a deadlock, after 3 states."
+END
+fail=0
+[ ${#jobs[@]} = 4 ] || fail=1
+for j in "${jobs[@]}"; do wait "$j" || fail=1; done
+exit $fail

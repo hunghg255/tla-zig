@@ -4,7 +4,7 @@ summary: Every option of the tla-zig command, and what each exit status means.
 ---
 
 ```text
-tla-zig [options] <model.zig>
+tla-zig [options] <model.zig>...
 ```
 
 ## Options
@@ -13,6 +13,8 @@ tla-zig [options] <model.zig>
 | --- | --- |
 | `--engine <e>` | `native` (default) runs your real Zig code. `tlc` translates to TLA+ and runs TLC. `both` runs both and compares. See [Engines](doc:engines). |
 | `--max-states <n>` | stop after `n` distinct states. Default 1,000,000. |
+| `--deadlock` | also report a state from which no call changes anything. See [Deadlocks](doc:concurrency#deadlocks). |
+| `--call-timeout <s>` | report a call that runs longer than `s` seconds as an endless loop, with its trace. Default 10; `0` waits forever. Native engine only. |
 | `--release` | build the native checker with `-OReleaseSafe`: much faster on big models, shorter stack traces. |
 | `--emit-tla <dir>` | write the TLA+ module and the TLC config to `<dir>`, and stop. |
 | `--explain` | show what tla-zig found in the file, and whether it translates to TLA+, then stop. |
@@ -22,14 +24,29 @@ tla-zig [options] <model.zig>
 | `-h`, `--help` | show the help. |
 | `--version` | print the version. |
 
+## Several models
+
+Give more than one file, or let your shell expand `models/*_model.zig`. Each model is checked in turn, a failure doesn't stop the rest, and the command exits with the status of the first model that failed.
+
+## Notes
+
+A pass means little if the interesting code never ran, so tla-zig says when it didn't:
+
+| Note | What to do |
+| --- | --- |
+| `tla-zig never calls f` | `f` is `pub` but neither an action nor a rule, for example `pub fn tryLock(w: u1) bool`. Call it from an action, remove `pub`, or list it in `tla_config.ignore`. |
+| `f never changed the state in this search` | its guard was false in every state. That can be right, or the guard is wrong. |
+| `the model has no rules` | only panics are found. |
+| `the model has no actions` | only the initial states are checked. |
+
 ## Exit status
 
 | Status | Meaning |
 | --- | --- |
 | 0 | no error found |
-| 1 | a rule broke, the code panicked, or a temporal property failed |
+| 1 | a rule broke, the code panicked or never returned, a temporal property failed, or `--deadlock` found a deadlock |
 | 2 | the search did not finish |
-| 3 | the model could not be checked, or the two engines disagree |
+| 3 | the model could not be checked (for example, a rule changes the state), or the two engines disagree |
 
 ## `--explain`
 

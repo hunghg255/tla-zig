@@ -39,6 +39,14 @@ Một hệ phân tán là một tập node cộng với mạng. Hãy mô hình h
 
 Đó là cách tla-zig tìm ra các lỗi trong [two-phase commit và Raft](doc:bugs-found).
 
+## Deadlock
+
+Deadlock là trạng thái mà từ đó không lời gọi nào thay đổi được gì: worker nào cũng đang chờ worker khác. Ở đó không có rule nào vỡ, nên hãy yêu cầu kiểm tra bằng `--deadlock`:
+
+[[code]]
+
+Mặc định tùy chọn này tắt, vì một model mà các worker chạy xong cũng kết thúc ở trạng thái không còn gì xảy ra. Hãy dùng nó cho model phải chạy mãi, hoặc cho các worker bắt đầu lại khi đã xong.
+
 ## Tiến triển
 
 Xen kẽ tìm ra rule vỡ và panic. Để kiểm tra rằng một điều tốt **cuối cùng sẽ** xảy ra (mọi người mua đều xong, một leader được bầu), bạn còn cần fairness. Xem [Thuộc tính temporal](doc:temporal-properties).

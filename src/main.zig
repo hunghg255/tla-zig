@@ -23,7 +23,7 @@ const version = "0.1.0";
 const usage =
     \\tla-zig - find the bugs your Zig tests miss
     \\
-    \\Usage: tla-zig [options] <model.zig>
+    \\Usage: tla-zig [options] <model.zig>...
     \\
     \\tla-zig checks every order of calls to your `pub fn`s, with every value
     \\their parameters can take, and reports the shortest list of calls that
@@ -34,6 +34,9 @@ const usage =
     \\                     tlc:    translate to TLA+ and run TLC (needs Java)
     \\                     both:   run both and compare the answers
     \\  --max-states <n>   stop after n distinct states (default 1000000)
+    \\  --deadlock         also report a state from which no call changes anything
+    \\  --call-timeout <s> report a call that runs longer than s seconds as an
+    \\                     endless loop, native engine (default 10, 0: never)
     \\  --release          build the native checker with -OReleaseSafe (faster,
     \\                     shorter stack traces)
     \\  --emit-tla <dir>   write the TLA+ module and TLC config to <dir>
@@ -52,9 +55,11 @@ const usage =
 const Engine = enum { native, tlc, both };
 
 const Options = struct {
-    path: []const u8 = "",
+    paths: []const []const u8 = &.{},
     engine: Engine = .native,
     max_states: usize = 1_000_000,
+    deadlock: bool = false,
+    call_timeout: u32 = 10,
     release: bool = false,
     emit_tla: ?[]const u8 = null,
     explain: bool = false,
@@ -91,10 +96,11 @@ pub fn main(init: std.process.Init) !u8 {
     if (init.environ_map.get("ZIG")) |z| opts.zig = z;
     if (init.environ_map.get("TLA2TOOLS_JAR")) |j| opts.tlc_jar = j;
 
+    var paths: std.ArrayList([]const u8) = .empty;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg: []const u8 = args[i];
-        const needs_value = std.mem.eql(u8, arg, "--engine") or std.mem.eql(u8, arg, "--max-states") or
+        const needs_value = std.mem.eql(u8, arg, "--engine") or std.mem.eql(u8, arg, "--max-states") or std.mem.eql(u8, arg, "--call-timeout") or
             std.mem.eql(u8, arg, "--emit-tla") or std.mem.eql(u8, arg, "--zig") or
             std.mem.eql(u8, arg, "--tlc-jar") or std.mem.eql(u8, arg, "--java");
         if (needs_value and i + 1 >= args.len) {
@@ -119,6 +125,14 @@ pub fn main(init: std.process.Init) !u8 {
                 try out.print("tla-zig: --max-states needs a number\n", .{});
                 return 2;
             };
+        } else if (std.mem.eql(u8, arg, "--call-timeout")) {
+            i += 1;
+            opts.call_timeout = std.fmt.parseInt(u32, args[i], 10) catch {
+                try out.print("tla-zig: --call-timeout needs a number of seconds\n", .{});
+                return 2;
+            };
+        } else if (std.mem.eql(u8, arg, "--deadlock")) {
+            opts.deadlock = true;
         } else if (std.mem.eql(u8, arg, "--release")) {
             opts.release = true;
         } else if (std.mem.eql(u8, arg, "--emit-tla")) {
@@ -138,48 +152,61 @@ pub fn main(init: std.process.Init) !u8 {
         } else if (arg.len > 0 and arg[0] == '-') {
             try out.print("tla-zig: unknown option `{s}`\n\n{s}", .{ arg, usage });
             return 2;
-        } else if (opts.path.len == 0) {
-            opts.path = arg;
         } else {
-            try out.print("tla-zig: give one model file\n", .{});
-            return 2;
+            try paths.append(a, arg);
         }
     }
-    if (opts.path.len == 0) {
+    opts.paths = paths.items;
+    if (opts.paths.len == 0) {
         try out.writeAll(usage);
         return 2;
     }
-    return run(ctx, opts);
+    if (opts.paths.len == 1) return run(ctx, opts, opts.paths[0]);
+
+    // Several models: check them all, and exit with the first failure.
+    var code: u8 = 0;
+    var failed: std.ArrayList([]const u8) = .empty;
+    for (opts.paths, 0..) |path, n| {
+        try out.print("{s}== {s}\n", .{ if (n > 0) "\n" else "", path });
+        try out.flush();
+        const c = try run(ctx, opts, path);
+        if (c != 0) try failed.append(a, path);
+        if (code == 0) code = c;
+    }
+    if (opts.explain or opts.emit_tla != null) return code;
+    try out.print("\n{d} of {d} models passed.\n", .{ opts.paths.len - failed.items.len, opts.paths.len });
+    for (failed.items) |f| try out.print("  failed: {s}\n", .{f});
+    return code;
 }
 
-fn run(ctx: Ctx, opts: Options) !u8 {
+fn run(ctx: Ctx, opts: Options, path: []const u8) !u8 {
     const a = ctx.a;
     const out = ctx.out;
-    const abs_path = Io.Dir.cwd().realPathFileAlloc(ctx.io, opts.path, a) catch |err| {
-        try out.print("tla-zig: can't open {s}: {t}\n", .{ opts.path, err });
+    const abs_path = Io.Dir.cwd().realPathFileAlloc(ctx.io, path, a) catch |err| {
+        try out.print("tla-zig: can't open {s}: {t}\n", .{ path, err });
         return 3;
     };
-    const source = try Io.Dir.cwd().readFileAlloc(ctx.io, opts.path, a, .limited(16 * 1024 * 1024));
+    const source = try Io.Dir.cwd().readFileAlloc(ctx.io, path, a, .limited(16 * 1024 * 1024));
     const source_z = try a.dupeSentinel(u8, source, 0);
     var tree = try std.zig.Ast.parse(a, source_z, .{});
     if (tree.errors.len > 0) {
         for (tree.errors) |e| {
             const loc = tree.tokenLocation(0, e.token);
-            try out.print("{s}:{d}:{d}: error: ", .{ opts.path, loc.line + 1, loc.column + 1 });
+            try out.print("{s}:{d}:{d}: error: ", .{ path, loc.line + 1, loc.column + 1 });
             try tree.renderError(e, out);
             try out.writeAll("\n");
         }
         return 3;
     }
-    const file = std.fs.path.basename(opts.path);
+    const file = std.fs.path.basename(path);
 
     var diag: model.Diagnostic = .{};
     const m = model.read(a, &tree, abs_path, &diag) catch |err| switch (err) {
         error.ModelError => {
             if (diag.line > 0) {
-                try out.print("{s}:{d}: error: {s}\n", .{ opts.path, diag.line, diag.message });
+                try out.print("{s}:{d}: error: {s}\n", .{ path, diag.line, diag.message });
             } else {
-                try out.print("{s}: error: {s}\n", .{ opts.path, diag.message });
+                try out.print("{s}: error: {s}\n", .{ path, diag.message });
             }
             return 3;
         },
@@ -190,11 +217,15 @@ fn run(ctx: Ctx, opts: Options) !u8 {
     // the translation can't handle is still checked natively.
     var tdiag: translate.Diagnostic = .{};
     const module_name = try moduleName(a, file);
-    const tla: ?translate.Output = translate.translate(a, &m, file, module_name, &tdiag) catch |err| switch (err) {
+    var tla: ?translate.Output = translate.translate(a, &m, file, module_name, &tdiag) catch |err| switch (err) {
         error.Unsupported => null,
         else => return err,
     };
-    const tla_error = if (tla == null) try std.fmt.allocPrint(a, "{s}:{d}: {s}", .{ opts.path, tdiag.line, tdiag.message }) else "";
+    const tla_error = if (tla == null) try std.fmt.allocPrint(a, "{s}:{d}: {s}", .{ path, tdiag.line, tdiag.message }) else "";
+
+    if (opts.deadlock) if (tla) |*o| {
+        o.cfg = try std.mem.replaceOwned(u8, a, o.cfg, "CHECK_DEADLOCK FALSE", "CHECK_DEADLOCK TRUE");
+    };
 
     if (opts.explain) {
         try explain(ctx, &m, file, tla_error);
@@ -209,6 +240,16 @@ fn run(ctx: Ctx, opts: Options) !u8 {
         try writeTla(ctx, dir, o);
         try out.print("Wrote {s}/{s}.tla and {s}/{s}.cfg\n", .{ dir, o.module_name, dir, o.module_name });
         return 0;
+    }
+
+    for (m.skipped) |s| {
+        try out.print("Note: tla-zig never calls {s} ({s}:{d}): {s}.\n", .{ s.name, file, s.line, s.reason() });
+    }
+    if (m.skipped.len > 0) try out.writeAll("      Call it from an action, remove `pub`, or list it in tla_config.ignore.\n");
+    if (m.actions.len == 0) {
+        try out.print("Note: {s} has no actions, so only the initial states are checked.\n", .{file});
+    } else if (m.invariants.len == 0 and m.config.properties.len == 0) {
+        try out.print("Note: {s} has no rules, so only panics are found.\n", .{file});
     }
 
     switch (opts.engine) {
@@ -254,8 +295,8 @@ fn writeTla(ctx: Ctx, dir: []const u8, o: translate.Output) !void {
     try Io.Dir.cwd().createDirPath(ctx.io, dir);
     const tla_path = try std.fs.path.join(ctx.a, &.{ dir, try std.fmt.allocPrint(ctx.a, "{s}.tla", .{o.module_name}) });
     const cfg_path = try std.fs.path.join(ctx.a, &.{ dir, try std.fmt.allocPrint(ctx.a, "{s}.cfg", .{o.module_name}) });
-    try Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = tla_path, .data = o.tla });
-    try Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = cfg_path, .data = o.cfg });
+    try writeIfChanged(ctx, tla_path, o.tla);
+    try writeIfChanged(ctx, cfg_path, o.cfg);
 }
 
 fn typeName(a: Allocator, m: *const model.Model, t: model.Type) ![]const u8 {
@@ -319,6 +360,10 @@ fn explain(ctx: Ctx, m: *const model.Model, file: []const u8, tla_error: []const
     }
     try out.print("\nRules checked in every state ({d}):\n", .{m.invariants.len});
     for (m.invariants) |fi| try out.print("  {s}()\n", .{m.fns[fi].name});
+    if (m.skipped.len > 0) {
+        try out.print("\nNever called ({d}):\n", .{m.skipped.len});
+        for (m.skipped) |s| try out.print("  {s} - {s}\n", .{ s.name, s.reason() });
+    }
     if (m.config.constraints.len > 0) {
         try out.writeAll("\nConstraints (the search stops where they are false):\n");
         for (m.config.constraints) |c| try out.print("  {s}()\n", .{c});
@@ -371,6 +416,9 @@ fn runNative(ctx: Ctx, opts: Options, m: *const model.Model, abs_path: []const u
         \\const tla = @import("tla");
         \\const model = @import("model");
         \\pub const panic = tla.panic;
+        \\pub const debug = struct {
+        \\    pub const handleSegfault = tla.handleSegfault;
+        \\};
         \\pub fn main(init: std.process.Init) !u8 {
         \\    return tla.main(model, init, &.{
     );
@@ -421,7 +469,9 @@ fn runNative(ctx: Ctx, opts: Options, m: *const model.Model, abs_path: []const u
 
     const max = try std.fmt.allocPrint(a, "{d}", .{opts.max_states});
     var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(a, &.{ bin_path, "--name", file, "--max-states", max });
+    const timeout = try std.fmt.allocPrint(a, "{d}", .{opts.call_timeout});
+    try argv.appendSlice(a, &.{ bin_path, "--name", file, "--max-states", max, "--call-timeout", timeout });
+    if (opts.deadlock) try argv.append(a, "--deadlock");
     if (machine) try argv.append(a, "--machine");
     const res = try std.process.run(a, ctx.io, .{ .argv = argv.items });
 
@@ -517,8 +567,18 @@ fn runTlc(ctx: Ctx, opts: Options, o: translate.Output, abs_path: []const u8, st
     try writeTla(ctx, dir, o);
     const tla_file = try std.fmt.allocPrint(a, "{s}.tla", .{o.module_name});
     const cfg_file = try std.fmt.allocPrint(a, "{s}.cfg", .{o.module_name});
+    // TLC names its working folder after the second it starts in, and unpacks
+    // its modules into Java's temporary folder, so runs at the same time
+    // would collide: give each run a folder of its own for both.
+    var id: [8]u8 = undefined;
+    ctx.io.random(&id);
+    const states = try std.fmt.allocPrint(a, "states-{x}", .{&id});
+    const states_path = try std.fs.path.join(a, &.{ dir, states });
+    try Io.Dir.cwd().createDirPath(ctx.io, states_path);
+    defer Io.Dir.cwd().deleteTree(ctx.io, states_path) catch {};
+    const tmp = try std.fmt.allocPrint(a, "-Djava.io.tmpdir={s}", .{states});
     const res = std.process.run(a, ctx.io, .{
-        .argv = &.{ opts.java, "-XX:+UseParallelGC", "-cp", jar, "tlc2.TLC", "-workers", "1", "-cleanup", "-metadir", "states", "-config", cfg_file, tla_file },
+        .argv = &.{ opts.java, "-XX:+UseParallelGC", tmp, "-cp", jar, "tlc2.TLC", "-workers", "1", "-cleanup", "-metadir", states, "-config", cfg_file, tla_file },
         .cwd = .{ .path = dir },
     }) catch |err| {
         try out.print("tla-zig: couldn't run `{s}`: {t}. TLC needs Java 11 or later.\n", .{ opts.java, err });
@@ -539,6 +599,7 @@ fn runTlc(ctx: Ctx, opts: Options, o: translate.Output, abs_path: []const u8, st
             const rest = line["Error: Invariant ".len..];
             s.name = rest[0 .. std.mem.indexOfScalar(u8, rest, ' ') orelse rest.len];
         }
+        if (std.mem.startsWith(u8, line, "Error: Deadlock reached")) s.verdict = "deadlock";
         if (std.mem.startsWith(u8, line, "Error: Temporal properties were violated")) s.verdict = "property";
         if (std.mem.indexOf(u8, line, "The first argument of Assert evaluated to FALSE") != null) s.verdict = "panic";
         if (std.mem.indexOf(u8, line, " distinct states found")) |pos| {
@@ -603,7 +664,7 @@ fn compare(ctx: Ctx, n: EngineResult, t: EngineResult) !u8 {
         agree = false;
         detail = "they found a different number of distinct states";
     }
-    if (agree and (std.mem.eql(u8, ns.verdict, "invariant") or std.mem.eql(u8, ns.verdict, "panic")) and ns.trace != null and ts.trace != null and ns.trace.? != ts.trace.?) {
+    if (agree and (std.mem.eql(u8, ns.verdict, "invariant") or std.mem.eql(u8, ns.verdict, "panic") or std.mem.eql(u8, ns.verdict, "deadlock")) and ns.trace != null and ts.trace != null and ns.trace.? != ts.trace.?) {
         agree = false;
         detail = "their shortest counterexamples have different lengths";
     }
@@ -617,6 +678,8 @@ fn compare(ctx: Ctx, n: EngineResult, t: EngineResult) !u8 {
                 try out.print("\nBoth engines agree: no error, {d} distinct states.\n", .{d});
             } else if (std.mem.eql(u8, ns.verdict, "invariant")) {
                 try out.print("\nBoth engines agree: rule {s} is broken, after {?d} states.\n", .{ ns.name, ns.trace });
+            } else if (std.mem.eql(u8, ns.verdict, "deadlock")) {
+                try out.print("\nBoth engines agree: a deadlock, after {?d} states.\n", .{ns.trace});
             } else if (std.mem.eql(u8, ns.verdict, "panic")) {
                 try out.print("\nBoth engines agree: the code panics, after {?d} states.\n", .{ns.trace});
             } else {

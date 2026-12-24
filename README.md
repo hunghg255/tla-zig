@@ -175,10 +175,13 @@ Nothing says `start` is ever called, so a job that sits in the queue forever is 
 ## CLI
 
 ```text
-tla-zig [options] <model.zig>
+tla-zig [options] <model.zig>...
 
   --engine <e>       native (default), tlc or both
   --max-states <n>   stop after n distinct states (default 1000000)
+  --deadlock         also report a state from which no call changes anything
+  --call-timeout <s> report a call that runs longer than s seconds as an
+                     endless loop, native engine (default 10, 0: never)
   --release          build the native checker with -OReleaseSafe (much faster
                      on big models, shorter stack traces)
   --emit-tla <dir>   write the TLA+ module and TLC config to <dir>
@@ -248,6 +251,7 @@ Five dining philosophers (`examples/philosophers.zig`), 227,050 distinct states,
 ```shell
 zig build                 # build tla-zig
 zig build test            # unit tests of the native engine
+./tests/cli/check.sh      # what the command says, and its exit status
 ./tests/check-models.sh   # every model listed in an expected.txt
 ```
 

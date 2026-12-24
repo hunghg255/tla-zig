@@ -77,6 +77,28 @@ pub fn duplicate_vote(p: u2) void { ... }
 
 That is how tla-zig found the bugs in [two-phase commit and Raft](doc:bugs-found).
 
+## Deadlocks
+
+A deadlock is a state from which no call changes anything: every worker waits for another. No rule is broken there, so ask for it with `--deadlock`:
+
+```text
+$ tla-zig --deadlock tests/cli/deadlock.zig
+Checking deadlock.zig: 2 state variables, 1 action (2 with arguments), 1 rule, 1 initial state.
+Error: Deadlock reached: no call changes this state.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+  lock = .{ false, false }
+  pc = .{ 0, 0 }
+State 2: <step(0)>
+  lock = .{ true, false }
+  pc = .{ 1, 0 }
+State 3: <step(1)>
+  lock = .{ true, true }
+  pc = .{ 1, 1 }
+```
+
+It is off by default, because a model whose workers finish also ends in a state where nothing can happen. Use it for models that should run forever, or let the workers start again when they are done.
+
 ## Progress
 
 Interleaving finds broken rules and panics. To check that something good **eventually** happens (every buyer finishes, a leader is elected) you also need fairness. See [Temporal properties](doc:temporal-properties).

@@ -29,6 +29,14 @@ const en = {
   translateHint: (file) =>
     `The playground runs the translation, so it checks what the translation supports. The CLI's native engine runs your real Zig and can check this file: ${cli(file)}.`,
 
+  skippedTitle: (count) => (count === 1 ? "One function was never called" : `${count} functions were never called`),
+  skippedWhy: {
+    rule_with_parameters: "it returns <code>bool</code>, but a rule takes no parameters.",
+    returns_value: "it returns a value, and an action returns <code>void</code> or <code>!void</code>.",
+    generic: "it is generic, so its parameters have no list of values.",
+  },
+  skippedHint: "Call it from an action, or remove <code>pub</code> if it is a helper.",
+
   passTitle: "No error found",
   passBody:
     "Every order of calls, with every value of their parameters, keeps every rule and never panics. That holds for the values tla-zig tries for each type.",
@@ -103,6 +111,14 @@ const vi = {
   translateTitle: "Bản dịch TLA+ không xử lý được file này",
   translateHint: (file) =>
     `Playground chạy bản dịch, nên chỉ kiểm tra được những gì bản dịch hỗ trợ. Engine native của CLI chạy code Zig thật và kiểm tra được file này: ${cli(file)}.`,
+
+  skippedTitle: (count) => `${count} hàm chưa bao giờ được gọi`,
+  skippedWhy: {
+    rule_with_parameters: "hàm trả về <code>bool</code>, nhưng rule không được có tham số.",
+    returns_value: "hàm trả về một giá trị, còn action phải trả về <code>void</code> hoặc <code>!void</code>.",
+    generic: "hàm là generic, nên không có danh sách giá trị cho tham số.",
+  },
+  skippedHint: "Hãy gọi nó từ một action, hoặc bỏ <code>pub</code> nếu nó là hàm phụ.",
 
   passTitle: "Không tìm thấy lỗi",
   passBody:

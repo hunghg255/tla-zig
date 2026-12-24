@@ -13,6 +13,7 @@ Cả hai engine đọc file model theo cùng một cách. Bạn không phải đ
 | `pub fn name() bool` | một rule, được kiểm tra ở mọi trạng thái. |
 | `pub fn init(params) void` | chạy một lần cho mỗi bộ tham số để tạo các trạng thái ban đầu. |
 | `pub const tla_config = .{ ... }` | thuộc tính về tương lai, fairness, constraint. Xem [Thuộc tính temporal](doc:temporal-properties). |
+| `pub fn` khác, như `pub fn pop() ?u8` | không được gọi, và tla-zig in một ghi chú. |
 | mọi thứ không có `pub` | hàm phụ. Hàm phụ có thể đọc và thay đổi trạng thái. |
 
 ## Trạng thái
@@ -38,6 +39,10 @@ Khi các biến ban đầu phụ thuộc lẫn nhau, hãy viết một `pub fn i
 ## Action
 
 Action là bất kỳ `pub fn` nào trả về `void` hoặc error union với `void` (`!void`). tla-zig gọi nó từ mọi trạng thái tới được, với mọi tổ hợp giá trị tham số.
+
+[[code]]
+
+Hàm trả về giá trị không phải là action, nên hãy gọi nó từ một action:
 
 [[code]]
 

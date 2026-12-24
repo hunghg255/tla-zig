@@ -1590,10 +1590,17 @@ pub const Translator = struct {
         var else_case: ?Node = null;
         var cases: std.ArrayList(Node) = .empty;
         try cases.appendSlice(self.a, sw.ast.cases);
-        for (cases.items) |case_node| {
+        // Zig only compiles a switch that covers every value. When a switch
+        // over a number or a bool has no `else`, its last prong is what is
+        // left after the others.
+        var has_else = subject.ty == .enum_type;
+        for (cases.items) |c| {
+            if (t.fullSwitchCase(c).?.ast.values.len == 0) has_else = true;
+        }
+        for (cases.items, 0..) |case_node, ci| {
             const case = t.fullSwitchCase(case_node).?;
             if (case.payload_token != null) return self.fail(case_node, "switch captures are not translated", .{});
-            if (case.ast.values.len == 0) {
+            if (case.ast.values.len == 0 or (!has_else and ci + 1 == cases.items.len)) {
                 else_case = case.ast.target_expr;
                 continue;
             }
@@ -1611,11 +1618,8 @@ pub const Translator = struct {
             for (taken.items) |c| try q.conds.append(self.a, try self.print("~{s}", .{c}));
             const r = try self.block(try self.single(q), e);
             try out.appendSlice(self.a, r.items);
-        } else if (subject.ty == .enum_type) {
-            // An exhaustive switch over an enum: nothing else can happen.
-        } else {
-            return self.fail(node, "a switch on a non-enum needs an `else` prong", .{});
         }
+        // Otherwise an exhaustive switch over an enum: nothing else can happen.
     }
 
     fn loopBody(self: *Translator, paths: Paths, body: Node, done: *Paths) Error!Paths {

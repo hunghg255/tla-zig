@@ -21,7 +21,7 @@ State 1: <Initial predicate>
 ...
 ```
 
-A rule should only read state. It can call helpers and use loops:
+A rule only reads state. One that changes it stops the check with status 3: it is most likely an action such as `pub fn tryStart() bool`, which belongs behind a `pub fn` that returns `void`. A rule can call helpers and use loops:
 
 ```zig
 pub fn one_leader_per_term() bool {
@@ -45,6 +45,8 @@ You don't need a rule for things Zig already checks. Every safety check that fir
 - `@panic("...")`
 - `.?` on `null`
 - division by zero
+
+A segmentation fault, such as recursion that never ends, is reported the same way. So is a call that doesn't return within 10 seconds (see [`--call-timeout`](doc:cli#options)).
 
 ```text
 Error: buyer(1) panicked: integer overflow

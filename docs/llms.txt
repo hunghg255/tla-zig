@@ -11,6 +11,8 @@
     tla-zig model.zig                  # native engine
     tla-zig --release model.zig        # faster on big state spaces
     tla-zig --engine both model.zig    # also TLC; needs Java + TLA2TOOLS_JAR
+    tla-zig --deadlock model.zig       # also report states where nothing can happen
+    tla-zig a_model.zig b_model.zig    # several models
     tla-zig --explain model.zig        # what tla-zig found in the file
     tla-zig --emit-tla out/ model.zig  # write out/model.tla and out/model.cfg
 
@@ -32,6 +34,11 @@ may `@import` the real code.
   std.debug.assert, @panic, `.?` on null, division by zero.
 - `return error.X` keeps the state your code left (real Zig semantics), so
   a missing `errdefer` shows up.
+- Any other `pub fn` (`pub fn tryLock(w: u1) bool`, `pub fn pop() ?u8`) is
+  never called: call it from an action (`_ = tryLock(w);`). Read the `Note:`
+  lines of a run: they name functions that never ran or never changed state,
+  which make a pass meaningless.
+- A rule must not change state (exit status 3).
 - Non-pub functions are helpers.
 
 Values tried: bool both; u0..u3 / i1..i3 every value; wider ints 0..3 or
@@ -75,6 +82,9 @@ Future properties and fairness go in one declaration:
   and `Where it panicked:` with the line in the model.
 - `Temporal property P ... was violated` then a lasso ending in
   `Back to state k` (a loop) or `Stuttering` (nothing happens again).
+- `Error: Deadlock reached` (with --deadlock): nothing can change this state. A
+  model that is meant to finish has such a state too.
+- `f() did not return after 10 s`: an endless loop, with the calls that lead to it.
 - `Both engines agree` (with --engine both). A disagreement is a tla-zig bug.
 
 Show the user each violation with its steps before changing any code. A pass

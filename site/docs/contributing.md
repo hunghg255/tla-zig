@@ -8,6 +8,7 @@ summary: How to build tla-zig, run its tests, and add a model to the test suite.
 ```shell
 zig build                 # build tla-zig
 zig build test            # unit tests of the native engine
+./tests/cli/check.sh      # what the command says, and its exit status
 ./tests/check-models.sh   # every model listed in an expected.txt
 ```
 
@@ -18,6 +19,7 @@ With `TLA2TOOLS_JAR` set, `check-models.sh` runs every model on both engines and
 | Folder | What is in it |
 | --- | --- |
 | `examples/` | the examples from the docs |
+| `tests/cli/` | what the command says and its exit status |
 | `tests/models/` | one model per feature, many with a planted bug |
 | `tests/tlaplus/` | ports of specs from tlaplus/Examples, with TLC's numbers on the originals |
 | `tests/realworld/` | real code, vendored unmodified, and its harnesses |

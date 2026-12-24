@@ -13,6 +13,7 @@ tla-zig reads a model file the same way in both engines. Nothing needs to be reg
 | `pub fn name() bool` | a rule, checked in every state. |
 | `pub fn init(params) void` | runs once per argument list to make the initial states. |
 | `pub const tla_config = .{ ... }` | properties about the future, fairness, constraints. See [Temporal properties](doc:temporal-properties). |
+| any other `pub fn`, like `pub fn pop() ?u8` | nothing calls it, and tla-zig prints a note. |
 | anything not `pub` | a helper. Helpers can read and change state. |
 
 ## State
@@ -58,6 +59,14 @@ pub fn withdraw(amount: u2) void {
     if (amount == 0) return;
     if (balance < amount) return;
     balance -= amount;
+}
+```
+
+A function that returns a value is not an action, so call it from one:
+
+```zig
+pub fn acquire(w: u1) void {
+    _ = tryAcquire(w); // fn tryAcquire(w: u1) bool
 }
 ```
 

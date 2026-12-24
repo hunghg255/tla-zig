@@ -31,6 +31,7 @@ Every distinct state is stored, so memory grows with the number of states and th
 
 - One worker thread. TLC can use several, but for most models the native engine is still faster.
 - Code reached from an action runs for real: don't do I/O, allocate without freeing, or read the clock in a model. Pass time in as a parameter instead.
+- Only `pub var`s of the model file are state. A `var` inside a struct or in an imported file is not put back between calls, so its value depends on the order of the search. Keep such state in the model and pass it in.
 - State must be plain data. Pointers and slices in state are not supported.
 
 ## The TLA+ translation
@@ -41,4 +42,3 @@ Only one file, and only the subset listed in [What the TLA+ translation supports
 
 - Symmetry reduction (treating workers as interchangeable).
 - Parallel search in the native engine.
-- Checking several models in one run.

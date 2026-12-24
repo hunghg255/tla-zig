@@ -39,9 +39,13 @@ pub const Options = struct {
     stats: bool = true,
     /// Print one machine-readable line at the end, for the CLI.
     machine: bool = false,
+    /// Report a state from which no call changes anything.
+    deadlock: bool = false,
 };
 
-pub const Verdict = enum { pass, invariant, panic, property, incomplete };
+/// `invalid`: the model can't be checked as written (a rule changes the
+/// state), so there is no answer.
+pub const Verdict = enum { pass, invariant, panic, property, deadlock, incomplete, invalid };
 
 pub const Outcome = struct {
     verdict: Verdict,
@@ -537,6 +541,76 @@ pub fn onPanic(msg: []const u8, first_trace_addr: ?usize) noreturn {
     std.debug.defaultPanic(msg, first_trace_addr);
 }
 
+/// Install in the root file, next to `panic`, as
+///
+///     pub const debug = struct {
+///         pub const handleSegfault = tla.handleSegfault;
+///     };
+///
+/// A segmentation fault in your code, such as recursion that never ends, is
+/// then reported with the steps that lead to it.
+pub fn handleSegfault(addr: ?usize, name: []const u8, ctx: ?std.debug.CpuContextPtr) noreturn {
+    if (!in_panic) {
+        in_panic = true;
+        if (panic_report) |report| {
+            report("segmentation fault (a bad pointer, or recursion that never ends)");
+            std.debug.print("\nZig stack trace of the panic:\n", .{});
+            // Endless recursion repeats one frame: a few are enough.
+            var addrs: [8]usize = undefined;
+            const trace = std.debug.captureCurrentStackTrace(.{ .context = ctx, .allow_unsafe_unwind = true }, &addrs);
+            std.debug.dumpStackTrace(&trace);
+            std.process.exit(1);
+        }
+    }
+    std.debug.defaultHandleSegfault(addr, name, ctx);
+}
+
+/// Watches for a call into the model that never returns. Only the CLI's
+/// driver starts it: it ends the process.
+const Watchdog = struct {
+    /// Odd while a call into the model is running.
+    var tick: std.atomic.Value(u64) = .init(0);
+    var expired: std.atomic.Value(bool) = .init(false);
+    var on = false;
+
+    fn enter() void {
+        if (on) tick.store(tick.raw + 1, .seq_cst);
+    }
+
+    fn leave() void {
+        if (!on) return;
+        tick.store(tick.raw + 1, .seq_cst);
+        // The watchdog is reading the checker's state: stay out of its way.
+        while (expired.load(.seq_cst)) std.atomic.spinLoopHint();
+    }
+
+    fn watch(io: std.Io, seconds: u32) void {
+        const polls = @as(u64, seconds) * 5;
+        var last: u64 = 0;
+        var same: u64 = 0;
+        while (true) {
+            io.sleep(.fromMilliseconds(200), .awake) catch return;
+            const now = tick.load(.seq_cst);
+            if (now != last or now % 2 == 0) {
+                last = now;
+                same = 0;
+                continue;
+            }
+            same += 1;
+            if (same < polls) continue;
+            expired.store(true, .seq_cst);
+            if (tick.load(.seq_cst) != now) {
+                expired.store(false, .seq_cst);
+                continue;
+            }
+            if (hang_report) |report| report(seconds);
+            std.process.exit(1);
+        }
+    }
+};
+
+var hang_report: ?*const fn (u32) void = null;
+
 fn plural(w: *Writer, n: usize, noun: []const u8) Writer.Error!void {
     if (n == 1) return w.print("1 {s}", .{noun});
     if (std.mem.endsWith(u8, noun, "y")) return w.print("{d} {s}ies", .{ n, noun[0 .. noun.len - 1] });
@@ -595,6 +669,10 @@ pub fn Checker(comptime M: type) type {
         cur_inst: u32 = no_parent,
         cur_phase: enum { initial, action, rule } = .initial,
         cur_rule: []const u8 = "",
+        /// A rule that changed the state, if one did.
+        bad_rule: ?[]const u8 = null,
+        /// Which actions changed the state at least once.
+        fired: [R.actions.len]bool = @splat(false),
         const Edge = struct { from: u32, to: u32, inst: u32 };
 
         var active: ?*Self = null;
@@ -758,6 +836,8 @@ pub fn Checker(comptime M: type) type {
         /// Runs one action instance on the loaded state. Returns the error
         /// it returned, if any.
         fn callInstance(inst: u32) ?anyerror {
+            Watchdog.enter();
+            defer Watchdog.leave();
             const a = actionOf(inst);
             inline for (R.actions, 0..) |name, ai| {
                 if (ai == a) {
@@ -813,6 +893,8 @@ pub fn Checker(comptime M: type) type {
         fn brokenInvariant(self: *Self) ?[]const u8 {
             self.cur_phase = .rule;
             defer self.cur_phase = .action;
+            Watchdog.enter();
+            defer Watchdog.leave();
             inline for (R.invariants) |name| {
                 self.cur_rule = name;
                 if (!callRule(name)) return name;
@@ -823,11 +905,41 @@ pub fn Checker(comptime M: type) type {
         fn inModel(self: *Self) bool {
             self.cur_phase = .rule;
             defer self.cur_phase = .action;
+            Watchdog.enter();
+            defer Watchdog.leave();
             inline for (R.constraints) |name| {
                 self.cur_rule = name;
                 if (!ruleByName(name)) return false;
             }
             return true;
+        }
+
+        /// A rule must only read: a change it makes would be lost, and the
+        /// function was likely meant as an action. Finds the rule that
+        /// changed the state since `rawSave(before)`.
+        fn findBadRule(self: *Self, before: []const u8) void {
+            self.cur_phase = .rule;
+            defer self.cur_phase = .action;
+            inline for (.{ R.invariants, R.constraints }) |list| inline for (list) |name| {
+                rawLoad(before);
+                self.cur_rule = name;
+                _ = ruleByName(name);
+                if (!rawSame(before)) {
+                    self.bad_rule = name;
+                    return;
+                }
+            };
+        }
+
+        fn badRule(self: *Self, name: []const u8) !Outcome {
+            try self.out.print(
+                \\Error: Rule {s} changes the state.
+                \\A `pub fn` with no parameters that returns `bool` is a rule, and a rule only reads.
+                \\If {s} is an action, make it return `void`, or call it from a `pub fn` that does.
+                \\If it is a helper, remove `pub`.
+                \\
+            , .{ name, name });
+            return self.finish(.{ .verdict = .invalid, .name = name });
         }
 
         // -- reporting ---------------------------------------------------------
@@ -902,30 +1014,41 @@ pub fn Checker(comptime M: type) type {
             load(self.buf(.snapshot));
             active = null;
             panic_report = null;
+            hang_report = null;
             return o;
         }
 
         fn reportPanic(msg: []const u8) void {
+            reportStop("panicked: ", "panics: ", msg);
+        }
+
+        fn reportHang(seconds: u32) void {
+            var b: [64]u8 = undefined;
+            const msg = std.fmt.bufPrint(&b, "after {d} s (an endless loop?)", .{seconds}) catch unreachable;
+            reportStop("did not return ", "does not return ", msg);
+        }
+
+        fn reportStop(did: []const u8, does: []const u8, msg: []const u8) void {
             const self = active.?;
             const w = self.out;
             var trace: usize = 0;
             w.writeAll("\n") catch {};
             switch (self.cur_phase) {
                 .initial => {
-                    w.print("Error: computing the initial states panicked: {s}\n", .{msg}) catch {};
+                    w.print("Error: computing the initial states {s}{s}\n", .{ did, msg }) catch {};
                 },
                 .rule => {
-                    w.print("Error: {s}() panicked: {s}\n", .{ self.cur_rule, msg }) catch {};
+                    w.print("Error: {s}() {s}{s}\n", .{ self.cur_rule, did, msg }) catch {};
                     if (self.cur_state != no_parent) trace = self.writeTrace(self.cur_state) catch 0;
                 },
                 .action => {
                     w.print("Error: ", .{}) catch {};
                     writeLabel(w, self.cur_inst) catch {};
-                    w.print(" panicked: {s}\n", .{msg}) catch {};
+                    w.print(" {s}{s}\n", .{ did, msg }) catch {};
                     trace = self.writeTrace(self.cur_state) catch 0;
                     w.print("State {d}: <", .{trace + 1}) catch {};
                     writeLabel(w, self.cur_inst) catch {};
-                    w.print("> panics: {s}\n", .{msg}) catch {};
+                    w.print("> {s}{s}\n", .{ does, msg }) catch {};
                 },
             }
             const left = if (self.cur_phase == .action and self.cur_state != no_parent) self.count - self.cur_state - 1 else 0;
@@ -963,8 +1086,13 @@ pub fn Checker(comptime M: type) type {
         /// Returns the broken invariant, if any.
         fn checkNew(self: *Self, id: u32) ?[]const u8 {
             self.cur_state = id;
-            if (self.brokenInvariant()) |name| return name;
-            if (!self.inModel()) {
+            const before = self.raw[raw_size..];
+            rawSave(before);
+            const broken = self.brokenInvariant();
+            const in_model = broken != null or self.inModel();
+            if (!rawSame(before)) self.findBadRule(before);
+            if (broken) |name| return name;
+            if (!in_model) {
                 self.cut.items[id] = true;
                 self.cut_count += 1;
             }
@@ -1026,6 +1154,8 @@ pub fn Checker(comptime M: type) type {
                     const F = @TypeOf(M.init);
                     const start = self.buf(.start);
                     save(start);
+                    Watchdog.enter();
+                    defer Watchdog.leave();
                     for (0..R.comboCount(F)) |c| {
                         load(start);
                         const args = R.argsFor(F, c);
@@ -1053,8 +1183,9 @@ pub fn Checker(comptime M: type) type {
         pub fn run(self: *Self) !Outcome {
             active = self;
             panic_report = reportPanic;
+            hang_report = reportHang;
             self.bufs = try self.gpa.alloc(i64, N * @typeInfo(Buf).@"enum".field_names.len);
-            self.raw = try self.gpa.alloc(u8, raw_size);
+            self.raw = try self.gpa.alloc(u8, raw_size * 2);
             self.setAny(0);
             save(self.buf(.snapshot));
 
@@ -1066,7 +1197,9 @@ pub fn Checker(comptime M: type) type {
             for (0..initial) |i| {
                 const id: u32 = @intCast(i);
                 load(self.stateAt(id, self.buf(.view)));
-                if (self.checkNew(id)) |name| {
+                const broken = self.checkNew(id);
+                if (self.bad_rule) |name| return self.badRule(name);
+                if (broken) |name| {
                     try self.out.print("Error: Invariant {s} is violated by the initial state:\n", .{name});
                     const n = try self.writeTrace(id);
                     try self.writeStats(0);
@@ -1093,21 +1226,27 @@ pub fn Checker(comptime M: type) type {
                 // back. An action that wrote nothing leaves the bytes as they
                 // were, which is cheap to see even for a large state.
                 load(cur);
-                rawSave(self.raw);
+                const raw = self.raw[0..raw_size];
+                rawSave(raw);
+                var moved = false;
                 for (0..R.instance_count) |i| {
                     const inst: u32 = @intCast(i);
-                    if (i > 0) rawLoad(self.raw);
+                    if (i > 0) rawLoad(raw);
                     self.cur_state = sid;
                     self.cur_inst = inst;
                     const err = callInstance(inst);
-                    if (rawSame(self.raw)) continue;
+                    if (rawSame(raw)) continue;
                     save(next);
                     if (std.mem.eql(i64, next, cur)) continue;
+                    moved = true;
+                    self.fired[actionOf(inst)] = true;
                     self.generated += 1;
                     const added = try self.add(next, cur, sid, inst);
                     if (added.is_new) {
                         if (err) |e| self.errs.items[added.id] = @errorName(e);
-                        if (self.checkNew(added.id)) |name| {
+                        const broken = self.checkNew(added.id);
+                        if (self.bad_rule) |name| return self.badRule(name);
+                        if (broken) |name| {
                             try self.out.print("Error: Invariant {s} is violated.\n", .{name});
                             const n = try self.writeTrace(added.id);
                             try self.writeStats(self.count - head - 2);
@@ -1118,14 +1257,28 @@ pub fn Checker(comptime M: type) type {
                         try self.edges.append(self.gpa, .{ .from = sid, .to = added.id, .inst = inst });
                     }
                 }
+                if (self.opts.deadlock and !moved) {
+                    try self.out.writeAll("Error: Deadlock reached: no call changes this state.\n");
+                    const n = try self.writeTrace(sid);
+                    try self.writeStats(self.count - head - 1);
+                    return self.finish(.{ .verdict = .deadlock, .trace_len = n });
+                }
             }
 
             if (want_graph) {
+                for (R.properties) |p| for ([_][]const u8{ p.p, p.q }) |name| {
+                    if (name.len == 0) continue;
+                    self.gpa.free(try self.evalAll(name));
+                    if (self.bad_rule) |bad| return self.badRule(bad);
+                };
                 if (try self.checkProperties()) |o| return o;
             }
 
             try self.out.writeAll("Model checking completed. No error has been found.\n");
             try self.writeStats(0);
+            if (self.opts.stats) for (R.actions, self.fired) |name, fired| {
+                if (!fired) try self.out.print("Note: {s} never changed the state in this search. If it should, check its guard.\n", .{name});
+            };
             return self.finish(.{ .verdict = .pass });
         }
 
@@ -1169,7 +1322,12 @@ pub fn Checker(comptime M: type) type {
             for (0..self.count) |i| {
                 self.cur_state = @intCast(i);
                 load(self.stateAt(@intCast(i), self.buf(.view)));
+                const before = self.raw[raw_size..];
+                rawSave(before);
+                Watchdog.enter();
                 vals[i] = ruleByName(name);
+                Watchdog.leave();
+                if (!rawSame(before)) self.bad_rule = name;
             }
             self.cur_phase = .action;
             return vals;
@@ -1595,6 +1753,15 @@ pub fn main(comptime M: type, init: std.process.Init, any_vars: []const []const 
         } else if (std.mem.eql(u8, a, "--name") and i + 1 < args.len) {
             i += 1;
             opts.model_name = args[i];
+        } else if (std.mem.eql(u8, a, "--call-timeout") and i + 1 < args.len) {
+            i += 1;
+            const seconds = try std.fmt.parseInt(u32, args[i], 10);
+            if (seconds > 0 and !@import("builtin").single_threaded) {
+                Watchdog.on = true;
+                (try std.Thread.spawn(.{}, Watchdog.watch, .{ init.io, seconds })).detach();
+            }
+        } else if (std.mem.eql(u8, a, "--deadlock")) {
+            opts.deadlock = true;
         } else if (std.mem.eql(u8, a, "--machine")) {
             opts.machine = true;
         }
@@ -1605,6 +1772,7 @@ pub fn main(comptime M: type, init: std.process.Init, any_vars: []const []const 
     return switch (o.verdict) {
         .pass => 0,
         .incomplete => 2,
+        .invalid => 3,
         else => 1,
     };
 }

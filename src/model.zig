@@ -126,6 +126,25 @@ pub const Config = struct {
     properties: []const Property = &.{},
 };
 
+/// A `pub fn` that is neither an action nor a rule, so nothing calls it.
+/// Left unsaid, a model of `pub fn tryLock() bool` with a parameter passes
+/// without `tryLock` ever running.
+pub const Skipped = struct {
+    name: []const u8,
+    line: usize,
+    why: Why,
+
+    pub const Why = enum { rule_with_parameters, returns_value, generic };
+
+    pub fn reason(s: Skipped) []const u8 {
+        return switch (s.why) {
+            .rule_with_parameters => "it returns `bool`, but a rule takes no parameters",
+            .returns_value => "it returns a value, and an action returns `void` or `!void`",
+            .generic => "it is generic, so its parameters have no list of values",
+        };
+    }
+};
+
 pub const Model = struct {
     tree: *const Ast,
     path: []const u8,
@@ -139,6 +158,7 @@ pub const Model = struct {
     actions: []const usize,
     invariants: []const usize,
     init_fn: ?usize,
+    skipped: []const Skipped = &.{},
 
     pub fn findFn(m: *const Model, name: []const u8) ?usize {
         for (m.fns, 0..) |f, i| if (f.owner == null and f.enum_owner == null and std.mem.eql(u8, f.name, name)) return i;
@@ -646,6 +666,40 @@ pub fn read(a: Allocator, tree: *const Ast, path: []const u8, diag: *Diagnostic)
         }
         if (f.params.len == 0 and f.ret == .bool and !usedByConfig(config, f.name)) try invariants.append(a, i);
     }
+    var skipped: std.ArrayList(Skipped) = .empty;
+    for (t.rootDecls()) |decl| {
+        if (t.nodeTag(decl) != .fn_decl) continue;
+        var buf: [1]Ast.Node.Index = undefined;
+        const proto = t.fullFnProto(&buf, t.nodeData(decl).node_and_node[0]).?;
+        if (proto.visib_token == null) continue;
+        const name = t.tokenSlice(proto.name_token orelse continue);
+        if (std.mem.eql(u8, name, "init") or std.mem.eql(u8, name, "main") or usedByConfig(config, name)) continue;
+        var generic = false;
+        var it = proto.iterate(t);
+        var n_params: usize = 0;
+        while (it.next()) |p| : (n_params += 1) {
+            if (p.type_expr == null) generic = true;
+            if (p.comptime_noalias) |tok| {
+                if (t.tokenTag(tok) == .keyword_comptime) generic = true;
+            }
+        }
+        if (!generic) {
+            const i = m.findFn(name) orelse continue;
+            if (std.mem.findScalar(usize, actions.items, i) != null) continue;
+            if (std.mem.findScalar(usize, invariants.items, i) != null) continue;
+        } else for (actions.items, 0..) |i, k| if (m.fns[i].node == decl) {
+            // The native engine can't call it either.
+            _ = actions.orderedRemove(k);
+            break;
+        };
+        const ret = if (proto.ast.return_type.unwrap()) |n| t.getNodeSource(n) else "";
+        try skipped.append(a, .{
+            .name = name,
+            .line = m.line(decl),
+            .why = if (generic) .generic else if (n_params > 0 and std.mem.eql(u8, ret, "bool")) .rule_with_parameters else .returns_value,
+        });
+    }
+    m.skipped = skipped.items;
     m.actions = actions.items;
     m.invariants = invariants.items;
 

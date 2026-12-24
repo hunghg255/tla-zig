@@ -85,7 +85,14 @@ fn run(a: std.mem.Allocator, file: []const u8, src: []const u8) ![]const u8 {
     try std.json.Stringify.encodeJsonString(o.tla, .{}, w);
     try w.writeAll(",\"cfg\":");
     try std.json.Stringify.encodeJsonString(o.cfg, .{}, w);
-    try w.writeAll("}");
+    try w.writeAll(",\"skipped\":[");
+    for (m.skipped, 0..) |s, i| {
+        if (i > 0) try w.writeAll(",");
+        try w.print("{{\"line\":{d},\"why\":\"{t}\",\"name\":", .{ s.line, s.why });
+        try std.json.Stringify.encodeJsonString(s.name, .{}, w);
+        try w.writeAll("}");
+    }
+    try w.writeAll("]}");
     return out.written();
 }
 

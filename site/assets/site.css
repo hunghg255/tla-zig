@@ -551,6 +551,7 @@ th { font-weight: 750; border-bottom-width: 2px; }
 .verdict { margin-bottom: 1.2rem; padding: 0.9rem 1.1rem; border-radius: 8px; border-left: 4px solid; }
 .verdict h2 { margin: 0 0 0.3rem; font-size: 1.15rem; line-height: 1.35; }
 .verdict p { margin: 0.3rem 0 0; color: var(--ink); }
+.verdict ul { margin: 0.3rem 0 0; padding-left: 1.2rem; }
 .verdict.good { border-color: var(--ok); background: color-mix(in srgb, var(--ok) 10%, transparent); }
 .verdict.bad { border-color: var(--bad); background: var(--bad-wash); }
 .verdict.warn { border-color: var(--zig); background: var(--zig-wash); }
