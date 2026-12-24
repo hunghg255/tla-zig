@@ -33,7 +33,8 @@ The translation refuses a method that also reads its receiver's variable by name
 - `if` and `else`, including `|v|` on optionals, and in a statement also `|*v|`.
 - Actions that return a value of any of these types; the value itself is dropped.
 - `switch`, as a statement and as an expression, with ranges and `else`, or covering every value without one. Prongs can capture `|x|`, and in a statement also `|*x|`.
-- `for` over arrays and constant ranges, and `while`, unrolled up to 64 times, or fewer when the conditions show that it ends sooner.
+- `for` over arrays, ranges and slices of arrays, with bounds that can change: `for (xs[0..len], 0..) |x, i|`, `for (&xs) |*x|`, `for (i + 1..len) |j|`.
+- Loops, `while` included, are unrolled up to 64 times, or fewer when the conditions show that it ends sooner.
 - `break`, `continue`, loop `else`, labels (`break :outer`, `continue :outer`), and loops and blocks that give a value: `blk: { ... break :blk v; }`, `for (xs) |x| { if (x > 1) break x; } else 0`.
 - Calls that change state inside a condition: `if (pop()) |v|`, `while (pop()) |v|`, `if (!tryLock()) return;`, `switch (try next())`, and on either side of `and` and `or`.
 
@@ -55,7 +56,7 @@ The translation refuses a method that also reads its receiver's variable by name
 
 - generic types, and unions without a tag;
 - code in other files (paste it above your model to translate it);
-- slices, pointer parameters, and an optional of an optional;
+- slices outside a `for`, pointer parameters, and an optional of an optional;
 - an error union kept in a variable (`const r = f();`, then `r catch ...`), an error as an argument, and `while ... else |err|`;
 - a labeled `switch`, recursion.
 

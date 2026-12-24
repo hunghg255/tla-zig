@@ -31,7 +31,8 @@ Bản dịch từ chối method vừa đọc biến của receiver bằng tên, 
 - `if` và `else`, kể cả `|v|` trên optional, và trong câu lệnh thì cả `|*v|`.
 - Action trả về giá trị thuộc các kiểu này; bản thân giá trị bị bỏ đi.
 - `switch`, dưới dạng câu lệnh và biểu thức, có khoảng và `else`, hoặc không có `else` nhưng bao hết mọi giá trị. Các nhánh có thể bắt giá trị bằng `|x|`, và trong câu lệnh thì cả `|*x|`.
-- `for` trên mảng và khoảng hằng, và `while`, được trải ra tối đa 64 lần, hoặc ít hơn khi các điều kiện cho thấy nó kết thúc sớm hơn.
+- `for` trên mảng, khoảng và slice của mảng, với cận có thể thay đổi: `for (xs[0..len], 0..) |x, i|`, `for (&xs) |*x|`, `for (i + 1..len) |j|`.
+- Vòng lặp, kể cả `while`, được trải ra tối đa 64 lần, hoặc ít hơn khi các điều kiện cho thấy nó kết thúc sớm hơn.
 - `break`, `continue`, `else` của vòng lặp, nhãn (`break :outer`, `continue :outer`), và vòng lặp hoặc block cho ra một giá trị: `blk: { ... break :blk v; }`, `for (xs) |x| { if (x > 1) break x; } else 0`.
 - Lời gọi có thay đổi trạng thái nằm trong điều kiện: `if (pop()) |v|`, `while (pop()) |v|`, `if (!tryLock()) return;`, `switch (try next())`, và ở cả hai vế của `and` và `or`.
 
@@ -53,7 +54,7 @@ Bản dịch từ chối method vừa đọc biến của receiver bằng tên, 
 
 - kiểu generic, và union không có tag;
 - code ở file khác (dán nó lên trên model để dịch);
-- slice, tham số con trỏ, và optional của optional;
+- slice ngoài `for`, tham số con trỏ, và optional của optional;
 - error union được giữ trong biến (`const r = f();` rồi `r catch ...`), error dùng làm tham số, và `while ... else |err|`;
 - `switch` có nhãn, đệ quy.
 

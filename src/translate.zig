@@ -418,6 +418,7 @@ pub const Translator = struct {
         if (opt.ty != .optional) return self.fail(node, "a capture or `orelse` needs an optional", .{});
         self.uses_null = true;
         if (std.mem.eql(u8, opt.expr, "NULL")) return self.boolSym(false);
+        if (opt.int != null) return self.boolSym(true);
         return .{ .expr = try self.print("({s} # NULL)", .{opt.expr}), .ty = .bool };
     }
 
@@ -1809,7 +1810,7 @@ pub const Translator = struct {
         if (opt.ty != .optional) return self.fail(node, "a capture needs an optional", .{});
         const by_ptr = t.tokenTag(pt) == .asterisk;
         const ty = opt.ty.optional.*;
-        var b: Binding = .{ .name = t.tokenSlice(if (by_ptr) pt + 1 else pt), .val = .{ .expr = opt.expr, .ty = ty, .hist = opt.hist }, .mutable = false };
+        var b: Binding = .{ .name = t.tokenSlice(if (by_ptr) pt + 1 else pt), .val = .{ .expr = opt.expr, .ty = ty, .int = opt.int, .hist = opt.hist }, .mutable = false };
         if (by_ptr) {
             var checks: Checks = .empty;
             const pl = try self.place(p, node, &checks);
@@ -1863,6 +1864,7 @@ pub const Translator = struct {
     fn splitValue(self: *Translator, p_in: Path, node: Node, want: ?Type, out: *std.ArrayList(Valued)) Error!void {
         const t = self.t;
         var p = p_in;
+        if (try self.splitLiterals(p, node, want, out)) return;
         {
             const saved = self.diag.*;
             var q = try p.clone(self.a);
@@ -1915,7 +1917,7 @@ pub const Translator = struct {
                     var none = try o.path.clone(self.a);
                     if (some.boolean == null) try none.conds.append(self.a, try self.print("~({s})", .{some.expr}));
                     var paths: Paths = .empty;
-                    try self.branch(none, rhs_node, null, .{ .value = want orelse child }, &paths);
+                    if (some.boolean != true) try self.branch(none, rhs_node, null, .{ .value = want orelse child }, &paths);
                     var ty = child;
                     for (paths.items) |q| {
                         if (q.val) |v| if (v.ty == .optional) {
@@ -1923,9 +1925,9 @@ pub const Translator = struct {
                         };
                         try out.append(self.a, .{ .path = q, .val = q.val orelse .{ .expr = "<none>", .ty = .unknown } });
                     }
-                    if (some.boolean != null) continue;
-                    try o.path.conds.append(self.a, some.expr);
-                    try out.append(self.a, .{ .path = o.path, .val = try self.coerce(.{ .expr = o.val.expr, .ty = ty, .hist = o.val.hist }, want) });
+                    if (some.boolean == false) continue;
+                    if (some.boolean == null) try o.path.conds.append(self.a, some.expr);
+                    try out.append(self.a, .{ .path = o.path, .val = try self.coerce(.{ .expr = o.val.expr, .ty = ty, .int = o.val.int, .hist = o.val.hist }, want) });
                 }
                 return;
             },
@@ -1995,6 +1997,37 @@ pub const Translator = struct {
 
     /// The value of `node` on path `p`. A call to a function in the file
     /// may split the path, so this returns one value per resulting path.
+    /// A search such as `find(key)`, which returns one of a few indexes or
+    /// `null`: one path for each keeps the index a number, so loops and
+    /// array accesses that use it stay small.
+    fn splitLiterals(self: *Translator, p_in: Path, node: Node, want: ?Type, out: *std.ArrayList(Valued)) Error!bool {
+        const max_literals = 8;
+        var p = try p_in.clone(self.a);
+        const target = self.callTarget(&p, node) orelse return false;
+        const f = self.m.fns[target.f];
+        if (f.ret_error or f.self_ptr) return false;
+        const ret = if (f.ret == .optional) f.ret.optional.* else f.ret;
+        if (ret != .int) return false;
+        const saved = self.diag.*;
+        var vals: std.ArrayList(Valued) = .empty;
+        self.callStmt(p, node, target, &vals) catch |err| {
+            if (err != error.Unsupported) return err;
+            self.diag.* = saved;
+            return false;
+        };
+        if (vals.items.len < 2 or vals.items.len > max_literals) return false;
+        for (vals.items) |v| {
+            if (v.path.status == .panicked) continue;
+            if (v.path.status != .running) return false;
+            if (v.val.int == null and !std.mem.eql(u8, v.val.expr, "NULL")) return false;
+        }
+        for (vals.items) |*v| if (v.path.status == .running) {
+            v.val = try self.coerce(v.val, want);
+        };
+        try out.appendSlice(self.a, vals.items);
+        return true;
+    }
+
     fn valueOf(self: *Translator, p_in: Path, node: Node, want: ?Type, out: *std.ArrayList(Valued)) Error!void {
         const t = self.t;
         var p = p_in;
@@ -2385,64 +2418,206 @@ pub const Translator = struct {
         const t = self.t;
         var p = p_in;
         const fl = t.fullFor(node).?;
-        // Capture names.
-        var names: std.ArrayList([]const u8) = .empty;
+        // Captures: `x` or `*x`.
+        const Capture = struct { name: []const u8, by_ptr: bool };
+        var captures: std.ArrayList(Capture) = .empty;
         var tk = fl.payload_token;
-        while (true) {
-            if (t.tokenTag(tk) == .asterisk) return self.fail(node, "pointer captures in `for` are not translated", .{});
-            try names.append(self.a, t.tokenSlice(tk));
-            if (t.tokenTag(tk + 1) == .comma and t.tokenTag(tk + 2) == .identifier) {
-                tk += 2;
-            } else break;
-        }
-        if (names.items.len != fl.ast.inputs.len) return self.fail(node, "unexpected `for` captures", .{});
-        // Every input must have a length known while translating.
-        var len: ?usize = null;
-        const Input = union(enum) { range: i128, array: Sym };
+        while (true) : (tk += 1) switch (t.tokenTag(tk)) {
+            .asterisk => {
+                tk += 1;
+                try captures.append(self.a, .{ .name = t.tokenSlice(tk), .by_ptr = true });
+            },
+            .identifier => try captures.append(self.a, .{ .name = t.tokenSlice(tk), .by_ptr = false }),
+            .comma => {},
+            else => break,
+        };
+        if (captures.items.len != fl.ast.inputs.len) return self.fail(node, "unexpected `for` captures", .{});
+        const usize_ty: Type = .{ .int = .{ .signed = false, .bits = 64 } };
+        const Input = union(enum) {
+            range: Sym,
+            /// An array that can't change while the loop runs.
+            array: struct { val: Sym, start: Sym },
+            /// `&xs` or `xs[a..b]`: read and written where it is.
+            elements: struct { of: Alias, start: Sym },
+        };
         var inputs: std.ArrayList(Input) = .empty;
+        var len: ?Sym = null;
         var checks: Checks = .empty;
-        for (fl.ast.inputs) |in_node| {
+        for (fl.ast.inputs, captures.items) |in_node, cap| {
+            var this_len: ?Sym = null;
             if (t.nodeTag(in_node) == .for_range) {
                 const lo_node, const hi_opt = t.nodeData(in_node).node_and_opt_node;
-                const lo = try self.expr(&p, lo_node, null, &checks);
-                const lo_v = lo.int orelse return self.fail(in_node, "the start of a `for` range must be known while translating", .{});
+                const lo = try self.expr(&p, lo_node, usize_ty, &checks);
                 if (hi_opt.unwrap()) |hi_node| {
-                    const hi = try self.expr(&p, hi_node, null, &checks);
-                    const hi_v = hi.int orelse return self.fail(in_node, "the end of a `for` range must be known while translating (a constant)", .{});
-                    len = @intCast(@max(hi_v - lo_v, 0));
+                    const hi = try self.expr(&p, hi_node, usize_ty, &checks);
+                    this_len = try self.arithOp(.sub, hi, lo, in_node, &checks);
                 }
-                try inputs.append(self.a, .{ .range = lo_v });
+                try inputs.append(self.a, .{ .range = lo });
+            } else if (t.fullSlice(in_node)) |sl| {
+                const start = try self.expr(&p, sl.ast.start, usize_ty, &checks);
+                const base = try self.elementsOf(&p, sl.ast.sliced, cap.by_ptr, &checks);
+                const size = base.array().len;
+                const end = if (sl.ast.end.unwrap()) |e| try self.expr(&p, e, usize_ty, &checks) else try self.intSym(@intCast(size), usize_ty);
+                try self.sliceCheck(&p, start, end, size, &checks, in_node);
+                var n = try self.arithOp(.sub, end, start, in_node, &checks);
+                // Its checks have passed, so it fits in the array.
+                if (n.int == null) n.bounds = .{ .lo = 0, .hi = @as(i128, @intCast(size)) - (start.int orelse 0) };
+                this_len = n;
+                try inputs.append(self.a, switch (base) {
+                    .place => |of| .{ .elements = .{ .of = of, .start = start } },
+                    .value => |v| .{ .array = .{ .val = v, .start = start } },
+                });
+            } else if (t.nodeTag(in_node) == .address_of) {
+                const base = try self.elementsOf(&p, t.nodeData(in_node).node, cap.by_ptr, &checks);
+                this_len = try self.intSym(@intCast(base.array().len), usize_ty);
+                try inputs.append(self.a, switch (base) {
+                    .place => |of| .{ .elements = .{ .of = of, .start = try self.intSym(0, usize_ty) } },
+                    .value => |v| .{ .array = .{ .val = v, .start = try self.intSym(0, usize_ty) } },
+                });
             } else {
                 const arr = try self.expr(&p, in_node, null, &checks);
-                if (arr.ty != .array) return self.fail(in_node, "`for` is translated over arrays and constant ranges", .{});
-                len = arr.ty.array.len;
-                try inputs.append(self.a, .{ .array = arr });
+                if (arr.ty != .array) return self.fail(in_node, "`for` is translated over arrays, slices of arrays and ranges", .{});
+                if (cap.by_ptr) return self.fail(in_node, "`|*x|` needs `&` before the array", .{});
+                this_len = try self.intSym(@intCast(arr.ty.array.len), usize_ty);
+                try inputs.append(self.a, .{ .array = .{ .val = arr, .start = try self.intSym(0, usize_ty) } });
             }
+            const n = this_len orelse continue;
+            if (len) |first| {
+                const same = first.int != null and n.int != null and first.int.? == n.int.?;
+                if (!same) try checks.append(self.a, try self.assertText(try self.print("{s} = {s}", .{ first.expr, n.expr }), "for loop over objects with non-equal lengths", node));
+                // A known length ends the loop soonest.
+                if (n.int != null) len = n;
+            } else len = n;
         }
         try self.addChecks(&p, checks);
         const n = len orelse return self.fail(node, "a `for` loop needs a bounded input", .{});
-        var cur = try self.single(p);
         const saved = p.locals.items.len;
         const from = out.items.len;
         const label = if (fl.label_token) |lt| t.tokenSlice(lt) else null;
-        for (0..n) |i| {
+        var cur = try self.single(p);
+        var exits: Paths = .empty;
+        var i: usize = 0;
+        while (cur.items.len > 0) : (i += 1) {
+            const at: i128 = @intCast(i);
+            var entering: Paths = .empty;
             for (cur.items) |*q| {
                 q.locals.shrinkRetainingCapacity(saved);
-                for (inputs.items, names.items) |in, nm| {
-                    if (std.mem.eql(u8, nm, "_")) continue;
-                    const v: Sym = switch (in) {
-                        .range => |lo| try self.intSym(lo + @as(i128, @intCast(i)), .{ .int = .{ .signed = false, .bits = 64 } }),
-                        .array => |arr| .{ .expr = try self.print("{s}[{d}]", .{ arr.expr, i }), .ty = arr.ty.array.child.* },
+                const dead = failed(q) or for (inputs.items) |in| {
+                    // `xs[lo + 3]` in an array of 3 can't have passed its
+                    // check, so no path gets here.
+                    const start = switch (in) {
+                        .range => |lo| lo,
+                        inline else => |x| x.start,
                     };
-                    try q.locals.append(self.a, .{ .name = nm, .val = v, .mutable = false });
+                    if (learned(q, start)) |b| if (b.lo > b.hi) break true;
+                } else false;
+                if (dead) {
+                    q.status = .panicked;
+                    try out.append(self.a, q.*);
+                    continue;
+                }
+                const more = if (learned(q, n)) |b| alwaysCompares(.greater_than, b, .{ .lo = at, .hi = at }) else null;
+                if (more orelse true) {
+                    var stay = if (more == null) try q.clone(self.a) else q.*;
+                    if (more == null) try stay.conds.append(self.a, try self.print("({s} > {d})", .{ n.expr, i }));
+                    try entering.append(self.a, stay);
+                }
+                if (!(more orelse false)) {
+                    if (more == null) try q.conds.append(self.a, try self.print("~(({s} > {d}))", .{ n.expr, i }));
+                    try exits.append(self.a, q.*);
                 }
             }
-            cur = try self.loopBody(cur, fl.ast.then_expr, label, mode, out);
-            if (cur.items.len == 0) break;
+            if (entering.items.len == 0) break;
+            if (n.int == null and i >= max_loop_unroll) {
+                try self.unrolledTooFar(entering, node, out);
+                break;
+            }
+            for (entering.items) |*q| for (inputs.items, captures.items) |in, cap| {
+                if (std.mem.eql(u8, cap.name, "_")) continue;
+                var b: Binding = .{ .name = cap.name, .val = undefined, .mutable = false };
+                switch (in) {
+                    .range => |lo| b.val = try self.plus(lo, at, node),
+                    .array => |x| b.val = try self.select(x.val, try self.print("[{s}]", .{(try self.plus(x.start, at, node)).expr}), x.val.ty.array.child.*),
+                    .elements => |e| {
+                        const sel = try self.print("[{s}]", .{(try self.plus(e.start, at, node)).expr});
+                        const al: Alias = .{
+                            .root = e.of.root,
+                            .is_state = e.of.is_state,
+                            .sel = try std.mem.concat(self.a, []const u8, &.{ e.of.sel, &.{sel} }),
+                            .ty = e.of.ty.array.child.*,
+                        };
+                        b.val = try self.aliasValue(q, al);
+                        if (cap.by_ptr) b.alias = al;
+                    },
+                }
+                try q.locals.append(self.a, b);
+            };
+            cur = try self.loopBody(entering, fl.ast.then_expr, label, mode, out);
         }
-        for (cur.items) |*q| q.locals.shrinkRetainingCapacity(saved);
         for (out.items[from..]) |*q| q.locals.shrinkRetainingCapacity(@min(saved, q.locals.items.len));
-        try self.loopElse(cur, fl.ast.else_expr, mode, out);
+        try self.loopElse(exits, fl.ast.else_expr, mode, out);
+    }
+
+    /// Whether a check on this path is known to fail: nothing runs after it.
+    fn failed(p: *const Path) bool {
+        for (p.conds.items) |c| if (std.mem.startsWith(u8, c, "Assert(FALSE,")) return true;
+        return false;
+    }
+
+    /// `s + n`, for a sum that is known to fit.
+    fn plus(self: *Translator, s: Sym, n: i128, node: Node) !Sym {
+        var fits: Checks = .empty;
+        return self.arithOp(.add, s, try self.intSym(n, .comptime_int), node, &fits);
+    }
+
+    fn unrolledTooFar(self: *Translator, paths: Paths, node: Node, out: *Paths) !void {
+        for (paths.items) |*q| {
+            try q.conds.append(self.a, try self.assertText("FALSE", "tla-zig: this loop ran more times than the TLA+ translation unrolls; check with --engine native", node));
+            q.status = .panicked;
+            try out.append(self.a, q.*);
+        }
+    }
+
+    const Elements = union(enum) {
+        place: Alias,
+        value: Sym,
+
+        fn array(e: Elements) Type.Array {
+            return switch (e) {
+                inline else => |x| x.ty.array,
+            };
+        }
+    };
+
+    /// The array behind `&xs` or `xs[a..b]`.
+    fn elementsOf(self: *Translator, p: *Path, node: Node, by_ptr: bool, checks: *Checks) Error!Elements {
+        const saved = self.diag.*;
+        var c1: Checks = .empty;
+        if (self.place(p, node, &c1)) |pl| {
+            if (pl.ty != .array) return self.fail(node, "`for` is translated over arrays, slices of arrays and ranges", .{});
+            try checks.appendSlice(self.a, c1.items);
+            return .{ .place = .{ .root = pl.root, .is_state = pl.is_state, .sel = pl.sel, .ty = pl.ty } };
+        } else |err| {
+            // A constant can't change while the loop runs.
+            if (err != error.Unsupported or by_ptr) return err;
+            self.diag.* = saved;
+        }
+        const v = try self.expr(p, node, null, checks);
+        if (v.ty != .array) return self.fail(node, "`for` is translated over arrays, slices of arrays and ranges", .{});
+        return .{ .value = v };
+    }
+
+    /// `xs[start..end]` stays inside an array of `size`.
+    fn sliceCheck(self: *Translator, p: *Path, start: Sym, end: Sym, size: usize, checks: *Checks, node: Node) !void {
+        const n: i128 = @intCast(size);
+        const fits = if (learned(p, end)) |b| alwaysCompares(.less_or_equal, b, .{ .lo = n, .hi = n }) else null;
+        if (fits != true) {
+            const cond = if (fits == false) "FALSE" else try self.print("{s} <= {d}", .{ end.expr, size });
+            try checks.append(self.a, try self.assertText(cond, "index out of bounds", node));
+        }
+        if (start.int != null and start.int.? == 0) return;
+        if (start.int != null and end.int != null and start.int.? <= end.int.?) return;
+        try checks.append(self.a, try self.assertText(try self.print("{s} <= {s}", .{ start.expr, end.expr }), "start index is larger than end index", node));
     }
 
     fn whileLoop(self: *Translator, p: Path, node: Node, mode: Mode, out: *Paths) Error!void {
@@ -2481,11 +2656,7 @@ pub const Translator = struct {
             }
             if (entering.items.len == 0) break;
             if (iterations >= max_loop_unroll) {
-                for (entering.items) |*q| {
-                    try q.conds.append(self.a, try self.assertText("FALSE", "tla-zig: this loop ran more times than the TLA+ translation unrolls; check with --engine native", node));
-                    q.status = .panicked;
-                    try out.append(self.a, q.*);
-                }
+                try self.unrolledTooFar(entering, node, out);
                 break;
             }
             cur = try self.loopBody(entering, wl.ast.then_expr, if (wl.label_token) |tk| t.tokenSlice(tk) else null, mode, out);
