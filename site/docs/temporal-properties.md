@@ -107,4 +107,4 @@ States where `small()` is false are still checked against the rules, but tla-zig
 
 ## Ignoring a pub fn
 
-A `pub fn` that returns `void` is an action, and one that returns `bool` is a rule. If it is neither, such as a debugging helper, list it in `.ignore`.
+A `pub fn` that returns `bool` and takes no parameters is a rule, and any other is an action. If it is neither, such as a debugging helper, list it in `.ignore`.

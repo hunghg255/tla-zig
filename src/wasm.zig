@@ -92,6 +92,13 @@ fn run(a: std.mem.Allocator, file: []const u8, src: []const u8) ![]const u8 {
         try std.json.Stringify.encodeJsonString(s.name, .{}, w);
         try w.writeAll("}");
     }
+    try w.writeAll("],\"maybeRules\":[");
+    for (o.maybe_rules, 0..) |fi, i| {
+        if (i > 0) try w.writeAll(",");
+        try w.print("{{\"line\":{d},\"name\":", .{m.line(m.fns[fi].node)});
+        try std.json.Stringify.encodeJsonString(m.fns[fi].name, .{}, w);
+        try w.writeAll("}");
+    }
     try w.writeAll("]}");
     return out.written();
 }

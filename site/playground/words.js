@@ -31,11 +31,14 @@ const en = {
 
   skippedTitle: (count) => (count === 1 ? "One function was never called" : `${count} functions were never called`),
   skippedWhy: {
-    rule_with_parameters: "it returns <code>bool</code>, but a rule takes no parameters.",
-    returns_value: "it returns a value, and an action returns <code>void</code> or <code>!void</code>.",
     generic: "it is generic, so its parameters have no list of values.",
+    no_values: "a parameter has no finite list of values.",
+    too_many: "it has too many lists of arguments.",
   },
   skippedHint: "Call it from an action, or remove <code>pub</code> if it is a helper.",
+  maybeRulesTitle: "Is this meant as a rule?",
+  maybeRulesHint:
+    "It only reads and returns <code>bool</code>, but a <code>false</code> from it is not reported. A rule takes no parameters and returns plain <code>bool</code>.",
 
   passTitle: "No error found",
   passBody:
@@ -114,11 +117,14 @@ const vi = {
 
   skippedTitle: (count) => `${count} hàm chưa bao giờ được gọi`,
   skippedWhy: {
-    rule_with_parameters: "hàm trả về <code>bool</code>, nhưng rule không được có tham số.",
-    returns_value: "hàm trả về một giá trị, còn action phải trả về <code>void</code> hoặc <code>!void</code>.",
     generic: "hàm là generic, nên không có danh sách giá trị cho tham số.",
+    no_values: "có tham số mà kiểu của nó không có danh sách giá trị hữu hạn.",
+    too_many: "hàm có quá nhiều bộ tham số.",
   },
   skippedHint: "Hãy gọi nó từ một action, hoặc bỏ <code>pub</code> nếu nó là hàm phụ.",
+  maybeRulesTitle: "Đây có phải là rule không?",
+  maybeRulesHint:
+    "Hàm này chỉ đọc và trả về <code>bool</code>, nhưng khi nó trả về <code>false</code> thì không được báo. Rule không có tham số và trả về đúng kiểu <code>bool</code>.",
 
   passTitle: "Không tìm thấy lỗi",
   passBody:

@@ -53,4 +53,4 @@ Các trạng thái mà `small()` sai vẫn được kiểm tra rule, nhưng tla-
 
 ## Bỏ qua một pub fn
 
-Một `pub fn` trả về `void` là action, còn trả về `bool` là rule. Nếu nó không phải cả hai, chẳng hạn một hàm phụ để debug, hãy liệt kê nó trong `.ignore`.
+Một `pub fn` trả về `bool` và không có tham số là rule, còn lại là action. Nếu nó không phải cả hai, chẳng hạn một hàm phụ để debug, hãy liệt kê nó trong `.ignore`.

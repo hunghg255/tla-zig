@@ -21,7 +21,7 @@ State 1: <Initial predicate>
 ...
 ```
 
-A rule only reads state. One that changes it stops the check with status 3: it is most likely an action such as `pub fn tryStart() bool`, which belongs behind a `pub fn` that returns `void`. A rule can call helpers and use loops:
+A rule only reads state. One that changes it stops the check with status 3: it is most likely an action such as `pub fn tryStart() bool`. Without parameters it reads as a rule, so remove its `pub` and call it from an action. A rule can call helpers and use loops:
 
 ```zig
 pub fn one_leader_per_term() bool {

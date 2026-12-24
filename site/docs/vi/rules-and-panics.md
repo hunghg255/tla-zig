@@ -11,7 +11,7 @@ Rule là một `pub fn` không tham số và trả về `bool`. tla-zig kiểm t
 
 [[code]]
 
-Rule chỉ được đọc trạng thái. Rule nào thay đổi trạng thái sẽ làm việc kiểm tra dừng với mã 3: nhiều khả năng đó là một action như `pub fn tryStart() bool`, và nên được gọi từ một `pub fn` trả về `void`. Rule có thể gọi hàm phụ và dùng vòng lặp:
+Rule chỉ được đọc trạng thái. Rule nào thay đổi trạng thái sẽ làm việc kiểm tra dừng với mã 3: nhiều khả năng đó là một action như `pub fn tryStart() bool`. Vì không có tham số nên nó bị hiểu là rule, hãy bỏ `pub` của nó và gọi nó từ một action. Rule có thể gọi hàm phụ và dùng vòng lặp:
 
 [[code]]
 

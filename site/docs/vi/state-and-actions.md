@@ -9,11 +9,10 @@ Cả hai engine đọc file model theo cùng một cách. Bạn không phải đ
 | --- | --- |
 | `pub var x: T = value;` | trạng thái. Một trạng thái là một bộ giá trị của tất cả các biến này. |
 | `pub var x: T = undefined;` | trạng thái bắt đầu một lần từ mỗi giá trị của `T`. |
-| `pub fn name(params) void` hoặc `!void` | một action, được gọi với mọi giá trị mà tham số có thể nhận. |
+| `pub fn name(params) T`, với `T` bất kỳ | một action, được gọi với mọi giá trị mà tham số có thể nhận. |
 | `pub fn name() bool` | một rule, được kiểm tra ở mọi trạng thái. |
 | `pub fn init(params) void` | chạy một lần cho mỗi bộ tham số để tạo các trạng thái ban đầu. |
 | `pub const tla_config = .{ ... }` | thuộc tính về tương lai, fairness, constraint. Xem [Thuộc tính temporal](doc:temporal-properties). |
-| `pub fn` khác, như `pub fn pop() ?u8` | không được gọi, và tla-zig in một ghi chú. |
 | mọi thứ không có `pub` | hàm phụ. Hàm phụ có thể đọc và thay đổi trạng thái. |
 
 ## Trạng thái
@@ -38,13 +37,17 @@ Khi các biến ban đầu phụ thuộc lẫn nhau, hãy viết một `pub fn i
 
 ## Action
 
-Action là bất kỳ `pub fn` nào trả về `void` hoặc error union với `void` (`!void`). tla-zig gọi nó từ mọi trạng thái tới được, với mọi tổ hợp giá trị tham số.
+Action là bất kỳ `pub fn` nào không phải rule, dù nó trả về gì. tla-zig gọi nó từ mọi trạng thái tới được, với mọi tổ hợp giá trị tham số.
 
 [[code]]
 
-Hàm trả về giá trị không phải là action, nên hãy gọi nó từ một action:
+### Hàm trả về giá trị
+
+`tryAcquire(w: u1) bool` và `pop() ?u8` được gọi như mọi action khác, và trace cho biết lời gọi đã trả về gì:
 
 [[code]]
+
+Một getter không thay đổi gì thì không tạo ra bước nào, nhưng vẫn được gọi ở mọi trạng thái, nên panic trong nó vẫn bị phát hiện. Có ba loại hàm trả về giá trị không được gọi, và tla-zig in một ghi chú: hàm generic, hàm có tham số mà kiểu không có danh sách giá trị hữu hạn (slice, con trỏ, số thực), và hàm có hơn 1.000.000 bộ tham số. Muốn bỏ qua một hàm phụ, hãy bỏ `pub` hoặc liệt kê nó trong `tla_config.ignore`.
 
 ### Điều kiện là các return sớm
 

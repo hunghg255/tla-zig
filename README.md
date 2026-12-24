@@ -53,7 +53,7 @@ Or give your coding agent this:
 
 ## How it works
 
-1. **Write a model.** A plain Zig file: `pub var`s are the state, `pub fn`s that return `void` or `!void` are the actions, and `pub fn ...() bool` are the rules.
+1. **Write a model.** A plain Zig file: `pub var`s are the state, `pub fn ...() bool` are the rules, and every other `pub fn` is an action.
 2. **Run tla-zig.** It tries every action with every value of its parameters, from every state it reaches, breadth first, and checks every rule in every state.
 3. **Get the steps.** The first broken rule or panic comes with the shortest sequence of calls that causes it.
 
@@ -115,7 +115,7 @@ A model is an ordinary Zig file. tla-zig reads it with the same rules in both en
 | --- | --- |
 | `pub var x: T = value;` | state. A state is one set of values for all of them. |
 | `pub var x: T = undefined;` | state that starts once from every value of `T`. |
-| `pub fn name(params) void` or `!void` | an action, called with every value its parameters can take. A call that changes nothing is not a step: an early `return` says *when* an action is allowed. |
+| `pub fn name(params) T`, for any `T` | an action, called with every value its parameters can take. A call that changes nothing is not a step: an early `return` says *when* an action is allowed. |
 | `pub fn name() bool` | a rule, checked in every state. |
 | `pub fn init(params) void` | runs once per argument list to make the initial states. |
 | a panic | a bug: integer overflow, index out of bounds, `unreachable`, `std.debug.assert`, `@panic`, `.?` on null, division by zero. |

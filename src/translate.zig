@@ -27,6 +27,8 @@ pub const Output = struct {
     module_name: []const u8,
     tla: []const u8,
     cfg: []const u8,
+    /// Actions that return `bool` and only read: they may be meant as rules.
+    maybe_rules: []const usize = &.{},
 };
 
 /// A value: a TLA+ expression and its Zig type. `int`/`boolean` hold the
@@ -104,6 +106,10 @@ const Checks = std.ArrayList([]const u8);
 
 const max_inline_depth = 24;
 const max_loop_unroll = 64;
+/// Branches in a loop double the paths each time round: give up before the
+/// translation takes all the memory. The native engine doesn't need it.
+const max_paths = 2048;
+const max_text = 64 * 1024 * 1024;
 const tlc_int_max: i128 = std.math.maxInt(i32);
 const tlc_int_min: i128 = -std.math.maxInt(i32);
 
@@ -132,6 +138,8 @@ pub const Translator = struct {
     /// The struct whose method is being translated, so `Self` names it.
     this: ?usize = null,
     bound_count: u32 = 0,
+    /// Bytes of TLA+ printed so far.
+    printed: usize = 0,
 
     // -- helpers --------------------------------------------------------------
 
@@ -142,7 +150,13 @@ pub const Translator = struct {
     }
 
     fn print(self: *Translator, comptime fmt: []const u8, args: anytype) ![]const u8 {
-        return std.fmt.allocPrint(self.a, fmt, args);
+        const s = try std.fmt.allocPrint(self.a, fmt, args);
+        self.printed += s.len;
+        if (self.printed > max_text) {
+            self.diag.message = "this code is too large to write out as TLA+";
+            return error.Unsupported;
+        }
+        return s;
     }
 
     fn tok(self: *Translator, node: Node) []const u8 {
@@ -1107,6 +1121,7 @@ pub const Translator = struct {
                 continue;
             }
             try self.exec(p, node, &out);
+            if (out.items.len > max_paths) return self.fail(node, "this code has too many paths to write out as TLA+", .{});
         }
         return out;
     }
@@ -1769,6 +1784,8 @@ pub const Translator = struct {
 
     fn unchanged(self: *Translator, q: Path) bool {
         if (q.status == .panicked) return false;
+        // Its checks still have to run: a read can be out of bounds.
+        for (q.conds.items) |c| if (mayFail(c)) return false;
         for (self.m.vars, 0..) |v, i| {
             const n = self.name(v.name) catch return false;
             if (!std.mem.eql(u8, n, q.state[i].expr)) return false;
@@ -1873,12 +1890,23 @@ pub const Translator = struct {
 
         // Actions
         var action_defs: std.ArrayList([]const u8) = .empty;
+        var maybe_rules: std.ArrayList(usize) = .empty;
         for (m.actions) |fi| {
             const f = m.fns[fi];
             var args: std.ArrayList(Sym) = .empty;
             for (f.params) |param| try args.append(self.a, .{ .expr = try self.name(param.name), .ty = param.ty });
             const start: Path = .{ .state = try self.initialState() };
-            const results = try self.runFunction(&start, fi, args.items, f.node);
+            const results = self.runFunction(&start, fi, args.items, f.node) catch |err| {
+                // Such a function may be a helper that happens to be `pub`.
+                if (err == error.Unsupported and self.diag.line == 0) self.diag.line = m.line(f.node);
+                if (err == error.Unsupported and f.ret != .void)
+                    self.diag.message = try self.print("{s}; if `{s}` is not an action, remove its `pub` or list it in tla_config.ignore", .{ self.diag.message, f.name });
+                return err;
+            };
+            const only_reads = outer: for (results.items) |q| {
+                for (q.state, start.state) |x, y| if (!std.mem.eql(u8, x.expr, y.expr)) break :outer false;
+            } else true;
+            if (f.ret == .bool and only_reads) try maybe_rules.append(self.a, fi);
             const head = try self.callText(f);
             try action_defs.append(self.a, try self.print(
                 "\\* {s}:{d}\n{s} ==\n  /\\ {s}\n  /\\ vars' # vars\n",
@@ -1889,7 +1917,7 @@ pub const Translator = struct {
         // Rules
         var rule_defs: std.ArrayList([]const u8) = .empty;
         for (m.fns, 0..) |f, fi| {
-            if (!f.is_pub or f.params.len != 0 or f.ret != .bool) continue;
+            if (!f.is_pub or !model.isRule(f)) continue;
             try rule_defs.append(self.a, try self.print("{s} == {s}\n", .{ try self.name(f.name), try self.predicate(fi) }));
         }
 
@@ -1959,7 +1987,7 @@ pub const Translator = struct {
         for (prop_names.items) |n| try w.line(self, &c, "PROPERTY {s}", .{n});
         try w.line(self, &c, "CHECK_DEADLOCK FALSE", .{});
 
-        return .{ .module_name = module_name, .tla = b.items, .cfg = c.items };
+        return .{ .module_name = module_name, .tla = b.items, .cfg = c.items, .maybe_rules = maybe_rules.items };
     }
 };
 

@@ -191,11 +191,11 @@ function run() {
   setChart(null, `<p class="play-status">${t.checking}</p>`);
   worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
   const started = performance.now();
-  let skipped = [];
+  let notes = "";
   worker.onmessage = ({ data }) => {
     switch (data.type) {
       case "translated":
-        skipped = data.skipped;
+        notes = skippedBlock(data.skipped) + maybeRulesBlock(data.maybeRules);
         tlaPanel.innerHTML = `<figure class="code" data-lang="TLA+"><pre><code>${highlightTla(data.tla)}</code></pre></figure><figure class="code" data-lang="${t.tlcConfig}"><pre><code>${esc(data.cfg)}</code></pre></figure>`;
         resultPanel.innerHTML = `<p class="play-status">${t.checking}</p>`;
         break;
@@ -215,7 +215,7 @@ function run() {
       case "result":
         stop();
         showResult(data.result, performance.now() - started);
-        if (skipped.length) resultPanel.querySelector(".verdict").insertAdjacentHTML("afterend", skippedBlock(skipped));
+        resultPanel.querySelector(".verdict").insertAdjacentHTML("afterend", notes);
         prepareChart(data.result);
         break;
     }
@@ -235,10 +235,18 @@ function verdictBlock(tone, title, body) {
   return `<div class="verdict ${tone}"><h2>${title}</h2>${body}</div>`;
 }
 
-/** The public functions that are neither actions nor rules, so never ran. */
+/** The public functions whose arguments can't be listed, so never ran. */
 function skippedBlock(list) {
+  if (!list.length) return "";
   const items = list.map((s) => `<li><code>${esc(s.name)}</code>${t.atLine(s.line)}: ${t.skippedWhy[s.why]}</li>`).join("");
   return verdictBlock("warn", t.skippedTitle(list.length), `<ul>${items}</ul><p>${t.skippedHint}</p>`);
+}
+
+/** Actions that only read and return `bool`: maybe meant as rules. */
+function maybeRulesBlock(list) {
+  if (!list.length) return "";
+  const items = list.map((s) => `<li><code>${esc(s.name)}</code>${t.atLine(s.line)}</li>`).join("");
+  return verdictBlock("warn", t.maybeRulesTitle, `<ul>${items}</ul><p>${t.maybeRulesHint}</p>`);
 }
 
 function showUnsupported(d) {

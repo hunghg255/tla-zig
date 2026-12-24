@@ -23,7 +23,7 @@ self.onmessage = async ({ data }) => {
       self.postMessage({ type: "unsupported", ...t });
       return;
     }
-    self.postMessage({ type: "translated", tla: t.tla, cfg: t.cfg, skipped: t.skipped });
+    self.postMessage({ type: "translated", tla: t.tla, cfg: t.cfg, skipped: t.skipped, maybeRules: t.maybeRules });
     const r = check(t.tla, t.cfg, {
       maxStates,
       onProgress: (p) => self.postMessage({ type: "progress", ...p }),

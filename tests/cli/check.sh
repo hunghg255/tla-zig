@@ -36,10 +36,16 @@ group() {
 }
 
 group <<'END'
-expect 0 skipped.zig -- "never calls try_acquire (skipped.zig:5): it returns \`bool\`, but a rule takes no parameters" "never calls first (skipped.zig:10): it returns a value" "never calls set (skipped.zig:14): it is generic" "Note: release never changed the state"
+expect 0 skipped.zig -- "4 actions (6 with arguments), 1 rule" "never calls set: it is generic" "never calls count: a parameter has no finite list" "never calls sum: it has more than 1000000" "Note: is_free only reads" "Note: no_one only reads" "Note: release never changed the state"
+[ -z "${TLA2TOOLS_JAR:-}" ] || expect 0 --engine tlc skipped.zig -- "never calls set: it is generic" "never calls count: a parameter has no finite list" "never calls sum: it has more than 1000000" "Note: is_free only reads" "Note: no_one only reads"
+[ -z "${TLA2TOOLS_JAR:-}" ] || expect 0 --engine both skipped.zig -- "Both engines agree"
 expect 1 skipped.zig ../models/lost_update.zig rule_changes_state.zig -- "== ../models/lost_update.zig" "1 of 3 models passed." "failed: ../models/lost_update.zig"
 END
 group <<'END'
+expect 1 ../models/value_actions.zig -- "State 3: <tryAcquire(1) returned false>"
+expect 0 --explain skipped.zig -- "is_free(w: u1) - 2 argument lists" "Never called (3)" "TLA+ translation: ok"
+expect 0 many_paths.zig -- "7 distinct states" "No error has been found."
+expect 3 --engine tlc many_paths.zig -- "too many paths"
 expect 3 property_changes_state.zig -- "Error: Rule done changes the state."
 expect 1 endless_recursion.zig -- "Error: go() panicked: segmentation fault" "State 2: <go()>" "State 3: <go()> panics" "Where it panicked:"
 END

@@ -32,7 +32,8 @@ Kết quả đạt không có nhiều ý nghĩa nếu phần code quan trọng c
 
 | Ghi chú | Cách xử lý |
 | --- | --- |
-| `tla-zig never calls f` | `f` là `pub` nhưng không phải action hay rule, ví dụ `pub fn tryLock(w: u1) bool`. Hãy gọi nó từ một action, bỏ `pub`, hoặc liệt kê nó trong `tla_config.ignore`. |
+| `tla-zig never calls f` | không liệt kê được tham số của nó: hàm là generic, nhận slice, con trỏ hoặc số thực, hoặc có quá nhiều tổ hợp. Hãy gọi nó từ một action, hoặc bỏ `pub`. |
+| `f only reads, and a false from it is not reported` | `f` trả về `bool` nhưng có tham số hoặc có thể trả về lỗi, nên nó là action. Nếu bạn muốn nó là rule, hãy viết `pub fn f() bool` và lặp bên trong. |
 | `f never changed the state in this search` | điều kiện của nó sai ở mọi trạng thái. Có thể vậy là đúng, cũng có thể điều kiện bị viết sai. |
 | `the model has no rules` | chỉ tìm được panic. |
 | `the model has no actions` | chỉ kiểm tra các trạng thái ban đầu. |

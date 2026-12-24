@@ -29,6 +29,7 @@ The translation refuses a method that also reads its receiver's variable by name
 ## Control flow
 
 - `if` and `else`, including `|v|` on optionals.
+- Actions that return a value of any of these types; the value itself is dropped.
 - `switch`, as a statement and as an expression, with ranges and `else`, or covering every value without one.
 - `for` over arrays and constant ranges, and `while`, unrolled up to 64 times.
 - `break`, `continue`, loop `else`.

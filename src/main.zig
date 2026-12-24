@@ -242,10 +242,14 @@ fn run(ctx: Ctx, opts: Options, path: []const u8) !u8 {
         return 0;
     }
 
+    // The native engine reports the other reasons itself: it knows every type.
     for (m.skipped) |s| {
-        try out.print("Note: tla-zig never calls {s} ({s}:{d}): {s}.\n", .{ s.name, file, s.line, s.reason() });
+        if (s.why != .generic and opts.engine != .tlc) continue;
+        try out.print("Note: tla-zig never calls {s}: {s}.\n", .{ s.name, s.reason() });
     }
-    if (m.skipped.len > 0) try out.writeAll("      Call it from an action, remove `pub`, or list it in tla_config.ignore.\n");
+    if (opts.engine == .tlc) if (tla) |o| for (o.maybe_rules) |fi| {
+        try out.print("Note: {s} only reads, and a `false` from it is not reported. If it is a rule, write it without parameters, returning `bool`.\n", .{m.fns[fi].name});
+    };
     if (m.actions.len == 0) {
         try out.print("Note: {s} has no actions, so only the initial states are checked.\n", .{file});
     } else if (m.invariants.len == 0 and m.config.properties.len == 0) {
@@ -315,25 +319,6 @@ fn typeName(a: Allocator, m: *const model.Model, t: model.Type) ![]const u8 {
     };
 }
 
-fn domainSize(m: *const model.Model, t: model.Type) usize {
-    return switch (t) {
-        .bool => 2,
-        .int => |i| blk: {
-            const r = model.intRange(i);
-            break :blk @intCast(r.hi - r.lo + 1);
-        },
-        .enum_type => |e| m.enums[e].fields.len,
-        .optional => |o| domainSize(m, o.*) + 1,
-        .array => |arr| std.math.pow(usize, domainSize(m, arr.child.*), arr.len),
-        .struct_type => |x| blk: {
-            var n: usize = 1;
-            for (m.structs[x].fields) |f| n *= domainSize(m, f.ty);
-            break :blk n;
-        },
-        else => 0,
-    };
-}
-
 fn explain(ctx: Ctx, m: *const model.Model, file: []const u8, tla_error: []const u8) !void {
     const out = ctx.out;
     const a = ctx.a;
@@ -351,7 +336,7 @@ fn explain(ctx: Ctx, m: *const model.Model, file: []const u8, tla_error: []const
         for (f.params, 0..) |p, k| {
             if (k > 0) try out.writeAll(", ");
             try out.print("{s}: {s}", .{ p.name, try typeName(a, m, p.ty) });
-            n *= domainSize(m, p.ty);
+            n = std.math.mul(usize, n, model.domainSize(m, p.ty)) catch std.math.maxInt(usize);
         }
         try out.print(") - {d} argument list{s}", .{ n, if (n == 1) "" else "s" });
         if (contains(m.config.strong_fair, f.name)) try out.writeAll(", strongly fair");

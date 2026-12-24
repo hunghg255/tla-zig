@@ -27,6 +27,7 @@ Bản dịch từ chối method vừa đọc biến của receiver bằng tên, 
 ## Luồng điều khiển
 
 - `if` và `else`, kể cả `|v|` trên optional.
+- Action trả về giá trị thuộc các kiểu này; bản thân giá trị bị bỏ đi.
 - `switch`, dưới dạng câu lệnh và biểu thức, có khoảng và `else`, hoặc không có `else` nhưng bao hết mọi giá trị.
 - `for` trên mảng và khoảng hằng, và `while`, được trải ra tối đa 64 lần.
 - `break`, `continue`, `else` của vòng lặp.

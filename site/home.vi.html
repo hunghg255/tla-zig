@@ -18,7 +18,7 @@
 <section class="band how">
   <h2>Cách hoạt động</h2>
   <ol class="steps">
-    <li><h3>Viết model</h3><p>Một file Zig bình thường. Các <code>pub var</code> là trạng thái, các <code>pub fn</code> trả về <code>void</code> là action, các <code>pub fn ...() bool</code> là rule. Model có thể import code thật của bạn.</p></li>
+    <li><h3>Viết model</h3><p>Một file Zig bình thường. Các <code>pub var</code> là trạng thái, các <code>pub fn ...() bool</code> là rule, mọi <code>pub fn</code> khác là action. Model có thể import code thật của bạn.</p></li>
     <li><h3>Chạy tla-zig</h3><p>Từ mỗi trạng thái tới được, nó gọi mọi action với mọi giá trị tham số, duyệt theo chiều rộng, và kiểm tra mọi rule ở mọi trạng thái.</p></li>
     <li><h3>Nhận các bước</h3><p>Rule vỡ hoặc panic đầu tiên đi kèm chuỗi lời gọi ngắn nhất gây ra nó, và dòng code nơi safety check của Zig báo lỗi.</p></li>
   </ol>

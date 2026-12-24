@@ -165,6 +165,38 @@ pub fn domainLen(comptime T: type) usize {
     };
 }
 
+/// A function that returns a value is called only if it has at most this
+/// many lists of arguments: it may be a helper that happens to be `pub`.
+pub const max_value_combos = 1_000_000;
+
+/// How many values `T` has, without a compile error for a type that has no
+/// finite list (null). Stops counting past `max_value_combos`.
+fn domainSize(comptime T: type) ?usize {
+    comptime {
+        const n: usize = switch (@typeInfo(T)) {
+            .bool, .int, .@"enum" => domainLen(T),
+            .optional => |o| (domainSize(o.child) orelse return null) + 1,
+            .array => |a| blk: {
+                const child = domainSize(a.child) orelse return null;
+                if (child < 2) break :blk if (a.len == 0) 1 else child;
+                var n: usize = 1;
+                for (0..a.len) |_| {
+                    n *= child;
+                    if (n > max_value_combos) break;
+                }
+                break :blk n;
+            },
+            .@"struct" => |s| blk: {
+                var n: usize = 1;
+                for (stateFields(T)) |f| n = @min(n * (domainSize(s.field_types[f]) orelse return null), max_value_combos + 1);
+                break :blk n;
+            },
+            else => return null,
+        };
+        return @min(n, max_value_combos + 1);
+    }
+}
+
 /// The `i`th value tla-zig tries for `T`, in the order of `domain(T)`.
 pub fn valueAt(comptime T: type, i: usize) T {
     switch (@typeInfo(T)) {
@@ -429,41 +461,59 @@ pub fn Reflect(comptime M: type) type {
             return @typeInfo(@TypeOf(@field(M, d))) == .@"fn";
         }
 
-        fn returnsVoid(comptime F: type) bool {
-            const R = @typeInfo(F).@"fn".return_type orelse return false;
-            if (R == void) return true;
-            return switch (@typeInfo(R)) {
-                .error_union => |e| e.payload == void,
-                else => false,
+        /// What a function returns when it returns no error.
+        fn Payload(comptime F: type) type {
+            const Ret = @typeInfo(F).@"fn".return_type.?;
+            return switch (@typeInfo(Ret)) {
+                .error_union => |e| e.payload,
+                else => Ret,
             };
         }
 
-        pub const actions: []const [:0]const u8 = blk: {
-            var out: []const [:0]const u8 = &.{};
-            for (@typeInfo(M).@"struct".decl_names) |d| {
-                if (!isFn(d)) continue;
-                if (std.mem.eql(u8, d, "init") or std.mem.eql(u8, d, "main")) continue;
-                if (contains(ignored, d)) continue;
-                const F = @TypeOf(@field(M, d));
-                if (@typeInfo(F).@"fn".is_generic) continue;
-                if (!returnsVoid(F)) continue;
-                for (@typeInfo(F).@"fn".param_types) |P| _ = domainLen(P.?);
-                out = out ++ .{d};
-            }
-            break :blk out;
-        };
+        const Kind = enum { action, rule, other, no_values, too_many };
 
-        pub const invariants: []const [:0]const u8 = blk: {
-            var out: []const [:0]const u8 = &.{};
-            for (@typeInfo(M).@"struct".decl_names) |d| {
-                if (!isFn(d) or usedByConfig(d)) continue;
-                const info = @typeInfo(@TypeOf(@field(M, d))).@"fn";
-                if (info.is_generic or info.param_types.len != 0) continue;
-                if (info.return_type != bool) continue;
-                out = out ++ .{d};
+        /// What the public function `d` is to the checker.
+        fn kindOf(comptime d: []const u8) Kind {
+            comptime {
+                @setEvalBranchQuota(1_000_000);
+                if (std.mem.eql(u8, d, "init") or std.mem.eql(u8, d, "main") or contains(ignored, d)) return .other;
+                const F = @TypeOf(@field(M, d));
+                const info = @typeInfo(F).@"fn";
+                if (info.is_generic) return .other;
+                if (info.param_types.len == 0 and info.return_type == bool) return if (usedByConfig(d)) .other else .rule;
+                switch (@typeInfo(Payload(F))) {
+                    // An action must take values tla-zig can list: say so
+                    // with a compile error.
+                    .void => {
+                        for (info.param_types) |P| _ = domainLen(P.?);
+                        return .action;
+                    },
+                    .noreturn, .type, .comptime_int, .comptime_float => return .other,
+                    else => {},
+                }
+                var n: usize = 1;
+                for (info.param_types) |P| n = @min(n * (domainSize(P.?) orelse return .no_values), max_value_combos + 1);
+                return if (n > max_value_combos) .too_many else .action;
             }
-            break :blk out;
-        };
+        }
+
+        fn ofKind(comptime kind: Kind) []const [:0]const u8 {
+            comptime {
+                var out: []const [:0]const u8 = &.{};
+                for (@typeInfo(M).@"struct".decl_names) |d| {
+                    if (isFn(d) and kindOf(d) == kind) out = out ++ .{d};
+                }
+                return out;
+            }
+        }
+
+        /// Every public function that isn't a rule, whatever it returns.
+        pub const actions = ofKind(.action);
+        pub const invariants = ofKind(.rule);
+        /// Functions that return a value and can't be called: a parameter
+        /// has no finite list of values, or there are too many.
+        const no_values = ofKind(.no_values);
+        const too_many = ofKind(.too_many);
 
         pub const slots: usize = blk: {
             var n: usize = 0;
@@ -656,8 +706,10 @@ pub fn Checker(comptime M: type) type {
         via: std.ArrayList(u32) = .empty,
         depth: std.ArrayList(u32) = .empty,
         cut: std.ArrayList(bool) = .empty,
-        /// The error the action that made each state returned, if any.
-        errs: std.ArrayList(?[]const u8) = .empty,
+        /// What the action that made each state returned: an error, or a
+        /// value worth showing. Each text is stored once, in `texts`.
+        results: std.ArrayList(?[]const u8) = .empty,
+        texts: std.StringHashMapUnmanaged(void) = .empty,
         seen: std.HashMapUnmanaged(u32, void, IdCtx, std.hash_map.default_max_load_percentage) = .empty,
         edges: std.ArrayList(Edge) = .empty,
         generated: usize = 0,
@@ -695,7 +747,10 @@ pub fn Checker(comptime M: type) type {
             self.via.deinit(self.gpa);
             self.depth.deinit(self.gpa);
             self.cut.deinit(self.gpa);
-            self.errs.deinit(self.gpa);
+            self.results.deinit(self.gpa);
+            var it = self.texts.keyIterator();
+            while (it.next()) |k| self.gpa.free(k.*);
+            self.texts.deinit(self.gpa);
             self.seen.deinit(self.gpa);
             self.edges.deinit(self.gpa);
         }
@@ -845,15 +900,55 @@ pub fn Checker(comptime M: type) type {
                     const F = @TypeOf(f);
                     const args = R.argsFor(F, inst - R.instance_starts[ai]);
                     const Ret = @typeInfo(F).@"fn".return_type.?;
-                    if (@typeInfo(Ret) == .error_union) {
-                        @call(.auto, f, args) catch |err| return err;
-                    } else {
+                    const v = if (@typeInfo(Ret) == .error_union)
+                        @call(.auto, f, args) catch |err| return err
+                    else
                         @call(.auto, f, args);
-                    }
+                    if (comptime shown(@TypeOf(v))) Returned(ai).value = v;
                     return null;
                 }
             }
             unreachable;
+        }
+
+        /// The value action `ai` returned last.
+        fn Returned(comptime ai: usize) type {
+            return struct {
+                var value: R.Payload(@TypeOf(@field(M, R.actions[ai]))) = undefined;
+            };
+        }
+
+        /// Whether a trace shows a returned value of type `T`: only small
+        /// ones, which can't hold pointers or undefined fields.
+        fn shown(comptime T: type) bool {
+            return switch (@typeInfo(T)) {
+                .bool, .int => true,
+                .@"enum" => |e| e.mode == .exhaustive,
+                .optional => |o| @typeInfo(o.child) != .optional and shown(o.child),
+                else => false,
+            };
+        }
+
+        /// What the last call, of instance `inst`, returned, for the trace.
+        fn resultText(self: *Self, inst: u32, err: ?anyerror) !?[]const u8 {
+            var b: [256]u8 = undefined;
+            var w: Writer = .fixed(&b);
+            const a = actionOf(inst);
+            if (err) |e| {
+                w.print("error.{s}", .{@errorName(e)}) catch return null;
+            } else inline for (R.actions, 0..) |name, ai| if (ai == a) {
+                const T = R.Payload(@TypeOf(@field(M, name)));
+                if (comptime !shown(T)) return null;
+                formatValue(T, Returned(ai).value, &w) catch return null;
+            };
+            const gop = try self.texts.getOrPut(self.gpa, w.buffered());
+            if (!gop.found_existing) {
+                gop.key_ptr.* = self.gpa.dupe(u8, w.buffered()) catch |e| {
+                    self.texts.removeByPtr(gop.key_ptr);
+                    return e;
+                };
+            }
+            return gop.key_ptr.*;
         }
 
         fn writeLabel(w: *Writer, inst: u32) Writer.Error!void {
@@ -935,10 +1030,9 @@ pub fn Checker(comptime M: type) type {
             try self.out.print(
                 \\Error: Rule {s} changes the state.
                 \\A `pub fn` with no parameters that returns `bool` is a rule, and a rule only reads.
-                \\If {s} is an action, make it return `void`, or call it from a `pub fn` that does.
-                \\If it is a helper, remove `pub`.
+                \\If {s} is an action, call it from one: `pub fn do() void {{ _ = {s}(); }}`, and remove its `pub`.
                 \\
-            , .{ name, name });
+            , .{ name, name, name });
             return self.finish(.{ .verdict = .invalid, .name = name });
         }
 
@@ -974,7 +1068,7 @@ pub fn Checker(comptime M: type) type {
             } else {
                 try w.print("State {d}: <", .{number});
                 try writeLabel(w, self.via.items[id]);
-                if (self.errs.items[id]) |e| try w.print(" returned error.{s}", .{e});
+                if (self.results.items[id]) |r| try w.print(" returned {s}", .{r});
                 try w.writeAll(">\n");
             }
             try self.writeState(self.stateAt(id, self.buf(.view)));
@@ -1077,7 +1171,7 @@ pub fn Checker(comptime M: type) type {
             const d: u32 = if (parent_id == no_parent) 0 else self.depth.items[parent_id] + 1;
             try self.depth.append(self.gpa, d);
             try self.cut.append(self.gpa, false);
-            try self.errs.append(self.gpa, null);
+            try self.results.append(self.gpa, null);
             if (d > self.max_depth) self.max_depth = d;
             return .{ .id = id, .is_new = true };
         }
@@ -1114,6 +1208,8 @@ pub fn Checker(comptime M: type) type {
             try w.writeAll(", ");
             try plural(w, initial, "initial state");
             try w.writeAll(".\n");
+            for (R.no_values) |name| try w.print("Note: tla-zig never calls {s}: a parameter has no finite list of values.\n", .{name});
+            for (R.too_many) |name| try w.print("Note: tla-zig never calls {s}: it has more than {d} lists of arguments.\n", .{ name, max_value_combos });
         }
 
         fn isAny(self: *Self, comptime name: []const u8) bool {
@@ -1243,7 +1339,7 @@ pub fn Checker(comptime M: type) type {
                     self.generated += 1;
                     const added = try self.add(next, cur, sid, inst);
                     if (added.is_new) {
-                        if (err) |e| self.errs.items[added.id] = @errorName(e);
+                        self.results.items[added.id] = try self.resultText(inst, err);
                         const broken = self.checkNew(added.id);
                         if (self.bad_rule) |name| return self.badRule(name);
                         if (broken) |name| {
@@ -1276,8 +1372,12 @@ pub fn Checker(comptime M: type) type {
 
             try self.out.writeAll("Model checking completed. No error has been found.\n");
             try self.writeStats(0);
-            if (self.opts.stats) for (R.actions, self.fired) |name, fired| {
-                if (!fired) try self.out.print("Note: {s} never changed the state in this search. If it should, check its guard.\n", .{name});
+            if (self.opts.stats) inline for (R.actions, 0..) |name, i| if (!self.fired[i]) {
+                switch (R.Payload(@TypeOf(@field(M, name)))) {
+                    void => try self.out.print("Note: {s} never changed the state in this search. If it should, check its guard.\n", .{name}),
+                    bool => try self.out.print("Note: {s} only reads, and a `false` from it is not reported. If it is a rule, write it without parameters, returning `bool`.\n", .{name}),
+                    else => {},
+                }
             };
             return self.finish(.{ .verdict = .pass });
         }

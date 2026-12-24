@@ -50,7 +50,7 @@ pub fn buyer(b: u1) void {
 <section class="band how">
   <h2>How it works</h2>
   <ol class="steps">
-    <li><h3>Write a model</h3><p>A plain Zig file. <code>pub var</code>s are the state, <code>pub fn</code>s that return <code>void</code> are the actions, <code>pub fn ...() bool</code> are the rules. It can import your real code.</p></li>
+    <li><h3>Write a model</h3><p>A plain Zig file. <code>pub var</code>s are the state, <code>pub fn ...() bool</code> are the rules, every other <code>pub fn</code> is an action. It can import your real code.</p></li>
     <li><h3>Run tla-zig</h3><p>It calls every action with every value of its parameters, from every state it reaches, breadth first, and checks every rule in every state.</p></li>
     <li><h3>Get the steps</h3><p>The first broken rule or panic comes with the shortest sequence of calls that causes it, and the line where Zig's safety check fired.</p></li>
   </ol>

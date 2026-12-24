@@ -17,6 +17,9 @@ lost_update             1
 queue                   0
 rule_panic              1
 switch_numbers          1
+value_actions           1
+value_kinds             0
+value_panic             1
 wide                    0
 enum_values             1
 struct_records          0

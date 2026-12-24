@@ -34,7 +34,8 @@ A pass means little if the interesting code never ran, so tla-zig says when it d
 
 | Note | What to do |
 | --- | --- |
-| `tla-zig never calls f` | `f` is `pub` but neither an action nor a rule, for example `pub fn tryLock(w: u1) bool`. Call it from an action, remove `pub`, or list it in `tla_config.ignore`. |
+| `tla-zig never calls f` | its arguments can't be listed: it is generic, takes a slice, a pointer or a float, or has too many combinations. Call it from an action, or remove `pub`. |
+| `f only reads, and a false from it is not reported` | `f` returns `bool` but has a parameter or can return an error, so it is an action. If you meant a rule, write `pub fn f() bool` and loop inside it. |
 | `f never changed the state in this search` | its guard was false in every state. That can be right, or the guard is wrong. |
 | `the model has no rules` | only panics are found. |
 | `the model has no actions` | only the initial states are checked. |

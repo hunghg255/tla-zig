@@ -1,18 +1,33 @@
-//! `try_acquire` looks like a normal API, but it is neither an action nor a
-//! rule: tla-zig must say that nothing calls it.
+//! Public functions that tla-zig can't call, or that look like rules but
+//! aren't: it must say so.
 pub var held: [2]bool = .{ false, false };
-
-pub fn try_acquire(w: u1) bool {
-    held[w] = true;
-    return true;
-}
-
-pub fn first() ?u1 {
-    return if (held[0]) 0 else null;
-}
 
 pub fn set(comptime T: type, v: T) void {
     held[0] = v;
+}
+
+pub fn count(names: []const u8) usize {
+    return names.len;
+}
+
+pub fn sum(xs: [16]u8) usize {
+    var n: usize = 0;
+    for (xs) |x| n += x;
+    return n;
+}
+
+/// Meant as a rule, but it has a parameter.
+pub fn is_free(w: u1) bool {
+    return !held[w];
+}
+
+/// Meant as a rule, but it can return an error.
+pub fn no_one() !bool {
+    return !held[0] and !held[1];
+}
+
+pub fn holder() ?u1 {
+    return if (held[0]) 0 else null;
 }
 
 /// Never changes anything, because nothing ever acquires.

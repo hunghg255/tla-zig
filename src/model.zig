@@ -99,7 +99,9 @@ pub const Function = struct {
     name: []const u8,
     is_pub: bool,
     params: []const Param,
+    /// For a function that can return an error, what it returns otherwise.
     ret: Type,
+    ret_error: bool = false,
     body: Ast.Node.Index,
     node: Ast.Node.Index,
     /// For a method: the struct it is declared in.
@@ -126,21 +128,20 @@ pub const Config = struct {
     properties: []const Property = &.{},
 };
 
-/// A `pub fn` that is neither an action nor a rule, so nothing calls it.
-/// Left unsaid, a model of `pub fn tryLock() bool` with a parameter passes
-/// without `tryLock` ever running.
+/// A `pub fn` that nothing calls, because its arguments can't be listed.
+/// Left unsaid, a model passes without that function ever running.
 pub const Skipped = struct {
     name: []const u8,
     line: usize,
     why: Why,
 
-    pub const Why = enum { rule_with_parameters, returns_value, generic };
+    pub const Why = enum { generic, no_values, too_many };
 
     pub fn reason(s: Skipped) []const u8 {
         return switch (s.why) {
-            .rule_with_parameters => "it returns `bool`, but a rule takes no parameters",
-            .returns_value => "it returns a value, and an action returns `void` or `!void`",
             .generic => "it is generic, so its parameters have no list of values",
+            .no_values => "a parameter has no finite list of values",
+            .too_many => std.fmt.comptimePrint("it has more than {d} lists of arguments", .{max_value_combos}),
         };
     }
 };
@@ -258,6 +259,37 @@ const Reader = struct {
         }
     }
 
+    /// Why a function that returns a value can't be called, if it can't. A
+    /// type this file doesn't show may be fine for the native engine, so
+    /// only slices, pointers and floats are ruled out here.
+    fn unlistable(r: *Reader, m: *const Model, f: Function, proto: Ast.full.FnProto) Error!?Skipped.Why {
+        var n: usize = 1;
+        for (f.params) |p| {
+            if (p.ty == .native_only) continue;
+            n = @min(max_value_combos + 1, n * domainSize(m, p.ty));
+        }
+        var it = proto.iterate(r.tree);
+        while (it.next()) |p| if (r.noValues(p.type_expr.?, 0)) return .no_values;
+        return if (n > max_value_combos) .too_many else null;
+    }
+
+    fn noValues(r: *Reader, node: Ast.Node.Index, depth: u32) bool {
+        const t = r.tree;
+        if (depth > 8) return false;
+        if (t.fullPtrType(node) != null) return true;
+        switch (t.nodeTag(node)) {
+            .optional_type => return r.noValues(t.nodeData(node).node, depth + 1),
+            .array_type, .array_type_sentinel => return r.noValues(t.arrayType(node).ast.elem_type, depth + 1),
+            .identifier => {
+                const name = t.tokenSlice(t.nodeMainToken(node));
+                if (name[0] == 'f') if (std.fmt.parseInt(u16, name[1..], 10)) |_| return true else |_| {};
+                for (r.consts.items) |c| if (std.mem.eql(u8, c.name, name)) return r.noValues(c.node, depth + 1);
+                return false;
+            },
+            else => return false,
+        }
+    }
+
     /// The type of a state variable. A type the translation doesn't know is
     /// left to the native engine, which reports it if it can't check it.
     fn stateType(r: *Reader, node: Ast.Node.Index) Error!Type {
@@ -344,6 +376,19 @@ const Reader = struct {
 
     /// A function declared at the top of the file. `null` for one tla-zig
     /// skips: generic, or a helper with a type it doesn't know.
+    fn returnType(r: *Reader, node: Ast.Node.Index) Error!struct { Type, bool } {
+        const t = r.tree;
+        // `!T` is T after a `!`; `E!T` is one node.
+        const inferred = t.tokenTag(t.firstToken(node) - 1) == .bang;
+        const full = t.nodeTag(node) == .error_union;
+        const payload = if (full) t.nodeData(node).node_and_node[1] else node;
+        const ty = r.resolveType(payload) catch |err| switch (err) {
+            error.ModelError => Type.unknown,
+            else => return err,
+        };
+        return .{ ty, inferred or full };
+    }
+
     fn readFn(r: *Reader, decl: Ast.Node.Index, config: Config) Error!?Function {
         const t = r.tree;
         var buf: [1]Ast.Node.Index = undefined;
@@ -366,15 +411,13 @@ const Reader = struct {
             try params.append(r.a, .{ .name = pname, .ty = ty });
         }
         const ret_node = proto.ast.return_type.unwrap() orelse return null;
-        const ret: Type = r.resolveType(ret_node) catch |err| switch (err) {
-            error.ModelError => .unknown,
-            else => return err,
-        };
+        const ret, const ret_error = try r.returnType(ret_node);
         return .{
             .name = name,
             .is_pub = proto.visib_token != null,
             .params = params.items,
             .ret = ret,
+            .ret_error = ret_error,
             .body = body,
             .node = decl,
         };
@@ -411,15 +454,13 @@ const Reader = struct {
             try params.append(r.a, .{ .name = pname, .ty = ty });
         }
         const ret_node = proto.ast.return_type.unwrap() orelse return null;
-        const ret: Type = r.resolveType(ret_node) catch |err| switch (err) {
-            error.ModelError => .unknown,
-            else => return err,
-        };
+        const ret, const ret_error = try r.returnType(ret_node);
         return .{
             .name = t.tokenSlice(name_tok),
             .is_pub = proto.visib_token != null,
             .params = params.items,
             .ret = ret,
+            .ret_error = ret_error,
             .body = body,
             .node = decl,
             .owner = if (owner_ty == .struct_type) owner_ty.struct_type else null,
@@ -653,19 +694,6 @@ pub fn read(a: Allocator, tree: *const Ast, path: []const u8, diag: *Diagnostic)
     // Classify the public functions exactly as the native engine does.
     var actions: std.ArrayList(usize) = .empty;
     var invariants: std.ArrayList(usize) = .empty;
-    for (m.fns, 0..) |f, i| {
-        if (!f.is_pub or f.owner != null or f.enum_owner != null) continue;
-        if (std.mem.eql(u8, f.name, "init")) {
-            m.init_fn = i;
-            continue;
-        }
-        if (std.mem.eql(u8, f.name, "main") or contains(config.ignore, f.name)) continue;
-        if (f.ret == .void or f.ret == .error_void) {
-            try actions.append(a, i);
-            continue;
-        }
-        if (f.params.len == 0 and f.ret == .bool and !usedByConfig(config, f.name)) try invariants.append(a, i);
-    }
     var skipped: std.ArrayList(Skipped) = .empty;
     for (t.rootDecls()) |decl| {
         if (t.nodeTag(decl) != .fn_decl) continue;
@@ -673,31 +701,40 @@ pub fn read(a: Allocator, tree: *const Ast, path: []const u8, diag: *Diagnostic)
         const proto = t.fullFnProto(&buf, t.nodeData(decl).node_and_node[0]).?;
         if (proto.visib_token == null) continue;
         const name = t.tokenSlice(proto.name_token orelse continue);
-        if (std.mem.eql(u8, name, "init") or std.mem.eql(u8, name, "main") or usedByConfig(config, name)) continue;
-        var generic = false;
+        const at: ?usize = for (m.fns, 0..) |f, i| {
+            if (f.node == decl) break i;
+        } else null;
+        if (std.mem.eql(u8, name, "init")) {
+            m.init_fn = at;
+            continue;
+        }
+        if (std.mem.eql(u8, name, "main") or contains(config.ignore, name)) continue;
+        const ret = t.getNodeSource(proto.ast.return_type.unwrap() orelse continue);
+        // A type constructor, or a helper that always panics.
+        if (std.mem.eql(u8, ret, "type") or std.mem.eql(u8, ret, "noreturn") or std.mem.startsWith(u8, ret, "comptime_")) continue;
+
+        var why: ?Skipped.Why = null;
         var it = proto.iterate(t);
-        var n_params: usize = 0;
-        while (it.next()) |p| : (n_params += 1) {
-            if (p.type_expr == null) generic = true;
+        while (it.next()) |p| {
+            if (p.type_expr == null) why = .generic;
             if (p.comptime_noalias) |tok| {
-                if (t.tokenTag(tok) == .keyword_comptime) generic = true;
+                if (t.tokenTag(tok) == .keyword_comptime) why = .generic;
             }
         }
-        if (!generic) {
-            const i = m.findFn(name) orelse continue;
-            if (std.mem.findScalar(usize, actions.items, i) != null) continue;
-            if (std.mem.findScalar(usize, invariants.items, i) != null) continue;
-        } else for (actions.items, 0..) |i, k| if (m.fns[i].node == decl) {
-            // The native engine can't call it either.
-            _ = actions.orderedRemove(k);
-            break;
-        };
-        const ret = if (proto.ast.return_type.unwrap()) |n| t.getNodeSource(n) else "";
-        try skipped.append(a, .{
-            .name = name,
-            .line = m.line(decl),
-            .why = if (generic) .generic else if (n_params > 0 and std.mem.eql(u8, ret, "bool")) .rule_with_parameters else .returns_value,
-        });
+        if (why == null) {
+            const i = at orelse continue;
+            const f = m.fns[i];
+            if (isRule(f)) {
+                if (!usedByConfig(config, name)) try invariants.append(a, i);
+                continue;
+            }
+            if (f.ret != .void) why = try r.unlistable(&m, f, proto);
+            if (why == null) {
+                try actions.append(a, i);
+                continue;
+            }
+        }
+        try skipped.append(a, .{ .name = name, .line = m.line(decl), .why = why.? });
     }
     m.skipped = skipped.items;
     m.actions = actions.items;
@@ -714,6 +751,42 @@ pub fn read(a: Allocator, tree: *const Ast, path: []const u8, diag: *Diagnostic)
     return m;
 }
 
+pub fn isRule(f: Function) bool {
+    return f.params.len == 0 and f.ret == .bool and !f.ret_error;
+}
+
+/// A function that returns a value is called only if it has at most this
+/// many lists of arguments; the same number as in the native engine.
+pub const max_value_combos = 1_000_000;
+
+/// How many values tla-zig tries for `t`, up to just past
+/// `max_value_combos`. 0 for a type only the native engine knows.
+pub fn domainSize(m: *const Model, t: Type) usize {
+    const cap = max_value_combos + 1;
+    return @min(cap, switch (t) {
+        .bool => 2,
+        .int => |i| @as(usize, @intCast(intRange(i).hi - intRange(i).lo + 1)),
+        .enum_type => |e| m.enums[e].fields.len,
+        .optional => |o| if (domainSize(m, o.*) == 0) 0 else domainSize(m, o.*) + 1,
+        .array => |arr| blk: {
+            const child = domainSize(m, arr.child.*);
+            if (child < 2) break :blk if (arr.len == 0) 1 else child;
+            var n: usize = 1;
+            for (0..arr.len) |_| {
+                n *= child;
+                if (n >= cap) break;
+            }
+            break :blk n;
+        },
+        .struct_type => |x| blk: {
+            var n: usize = 1;
+            for (m.structs[x].fields) |f| n = @min(cap, n * domainSize(m, f.ty));
+            break :blk n;
+        },
+        else => 0,
+    });
+}
+
 fn usedByConfig(c: Config, name: []const u8) bool {
     if (contains(c.constraints, name) or contains(c.ignore, name)) return true;
     for (c.properties) |p| if (std.mem.eql(u8, p.p, name) or std.mem.eql(u8, p.q, name)) return true;
@@ -726,14 +799,14 @@ fn checkRuleImpl(r: *Reader, m: *const Model, name: []const u8, what: []const u8
         return error.ModelError;
     };
     const f = m.fns[i];
-    if (!f.is_pub or f.params.len != 0 or f.ret != .bool) {
+    if (!f.is_pub or !isRule(f)) {
         return r.fail(f.node, "{s} `{s}` must be `pub fn {s}() bool`", .{ what, name, name });
     }
 }
 
 fn checkActionImpl(r: *Reader, m: *const Model, name: []const u8) Error!void {
     for (m.actions) |i| if (std.mem.eql(u8, m.fns[i].name, name)) return;
-    r.diag.message = try std.fmt.allocPrint(r.a, "tla_config marks `{s}` fair, but it is not an action (a `pub fn` returning `void` or `!void`)", .{name});
+    r.diag.message = try std.fmt.allocPrint(r.a, "tla_config marks `{s}` fair, but it is not an action (a `pub fn` that tla-zig calls)", .{name});
     return error.ModelError;
 }
 

@@ -9,11 +9,10 @@ tla-zig reads a model file the same way in both engines. Nothing needs to be reg
 | --- | --- |
 | `pub var x: T = value;` | state. One state is one set of values for all of them. |
 | `pub var x: T = undefined;` | state that starts once from every value of `T`. |
-| `pub fn name(params) void` or `!void` | an action, called with every value its parameters can take. |
+| `pub fn name(params) T`, for any `T` | an action, called with every value its parameters can take. |
 | `pub fn name() bool` | a rule, checked in every state. |
 | `pub fn init(params) void` | runs once per argument list to make the initial states. |
 | `pub const tla_config = .{ ... }` | properties about the future, fairness, constraints. See [Temporal properties](doc:temporal-properties). |
-| any other `pub fn`, like `pub fn pop() ?u8` | nothing calls it, and tla-zig prints a note. |
 | anything not `pub` | a helper. Helpers can read and change state. |
 
 ## State
@@ -52,7 +51,7 @@ pub fn init(total: u2) void {
 
 ## Actions
 
-An action is any `pub fn` that returns `void` or an error union with `void` (`!void`). tla-zig calls it from every state it reaches, with every combination of argument values.
+An action is any `pub fn` that is not a rule, whatever it returns. tla-zig calls it from every state it reaches, with every combination of argument values.
 
 ```zig
 pub fn withdraw(amount: u2) void {
@@ -62,13 +61,16 @@ pub fn withdraw(amount: u2) void {
 }
 ```
 
-A function that returns a value is not an action, so call it from one:
+### Functions that return a value
 
-```zig
-pub fn acquire(w: u1) void {
-    _ = tryAcquire(w); // fn tryAcquire(w: u1) bool
-}
+`tryAcquire(w: u1) bool` and `pop() ?u8` are called like any other action, and the trace shows what a call returned:
+
+```text
+State 3: <tryAcquire(1) returned false>
+  held = .{ true, true }
 ```
+
+A getter that changes nothing makes no steps, but it is still called in every state, so a panic in it is found. Three kinds of functions that return a value are not called, and tla-zig prints a note: generic ones, ones with a parameter that has no finite list of values (a slice, a pointer, a float), and ones with more than 1,000,000 lists of arguments. Remove `pub` from a helper, or list it in `tla_config.ignore`, to leave it out.
 
 ### Guards are early returns
 
