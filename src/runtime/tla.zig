@@ -270,13 +270,19 @@ pub fn valueAt(comptime T: type, i: usize) T {
 
 const null_slot: i64 = std.math.minInt(i64);
 
+fn isScalar(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .bool, .int, .@"enum" => true,
+        else => false,
+    };
+}
+
 fn slotCount(comptime T: type) usize {
     return switch (@typeInfo(T)) {
         .bool, .int, .@"enum" => 1,
-        .optional => |o| switch (@typeInfo(o.child)) {
-            .bool, .int, .@"enum" => 1,
-            else => @compileError("tla-zig: optionals of " ++ @typeName(o.child) ++ " are not supported in state"),
-        },
+        // Null is a value of its own in a scalar's slot. Anything larger gets
+        // a slot that says whether it is there.
+        .optional => |o| if (isScalar(o.child)) 1 else 1 + slotCount(o.child),
         .array => |a| a.len * slotCount(a.child),
         .@"struct" => |s| blk: {
             var n: usize = 0;
@@ -337,7 +343,9 @@ fn decodeScalar(comptime T: type, s: i64) T {
 fn encodeBlank(comptime T: type, out: []i64) void {
     switch (@typeInfo(T)) {
         .@"enum" => |e| out[0] = encodeScalar(T, @field(T, e.field_names[0])),
-        .optional => out[0] = null_slot,
+        .optional => |o| if (comptime isScalar(o.child)) {
+            out[0] = null_slot;
+        } else @memset(out, 0),
         .array => |a| {
             const k = comptime slotCount(a.child);
             for (0..a.len) |i| encodeBlank(a.child, out[i * k ..][0..k]);
@@ -361,7 +369,12 @@ fn encodeBlank(comptime T: type, out: []i64) void {
 
 fn encode(comptime T: type, v: *const T, out: []i64) void {
     switch (@typeInfo(T)) {
-        .optional => |o| out[0] = if (v.*) |x| encodeScalar(o.child, x) else null_slot,
+        .optional => |o| if (comptime isScalar(o.child)) {
+            out[0] = if (v.*) |x| encodeScalar(o.child, x) else null_slot;
+        } else if (v.*) |*x| {
+            out[0] = 1;
+            encode(o.child, x, out[1..]);
+        } else @memset(out, 0),
         .array => |a| {
             // A runtime loop: an array can hold thousands of elements.
             const k = comptime slotCount(a.child);
@@ -401,7 +414,18 @@ fn encode(comptime T: type, v: *const T, out: []i64) void {
 /// Decodes into `r` in place, so a large value never sits on the stack.
 fn decode(comptime T: type, r: *T, in: []const i64) void {
     switch (@typeInfo(T)) {
-        .optional => |o| r.* = if (in[0] == null_slot) null else decodeScalar(o.child, in[0]),
+        .optional => |o| if (comptime isScalar(o.child)) {
+            r.* = if (in[0] == null_slot) null else decodeScalar(o.child, in[0]);
+        } else if (in[0] == 0) {
+            r.* = null;
+        } else {
+            // Built elsewhere than on the stack, as it can be large.
+            const payload = struct {
+                var value: o.child = undefined;
+            };
+            decode(o.child, &payload.value, in[1..]);
+            r.* = payload.value;
+        },
         .array => |a| {
             const k = comptime slotCount(a.child);
             for (r, 0..) |*e, i| decode(a.child, e, in[i * k ..][0..k]);

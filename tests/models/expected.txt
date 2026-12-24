@@ -35,3 +35,6 @@ union_inactive          1
 switch_values           0
 union_undefined         0
 union_returned          0
+optional_struct         0
+optional_null           1
+optional_mixed          0

@@ -391,6 +391,8 @@ const Reader = struct {
             .optional_type => {
                 const child = try r.a.create(Type);
                 child.* = try r.resolveType(t.nodeData(node).node);
+                // Both nulls would be the same value.
+                if (child.* == .optional) return r.fail(node, "tla-zig can't translate an optional of an optional", .{});
                 return .{ .optional = child };
             },
             .array_type => {

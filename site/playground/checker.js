@@ -103,6 +103,7 @@ export function formatValue(v, prev) {
   if (v === NULL) return mark("null");
   if (v instanceof Rec) {
     const same = prev instanceof Rec;
+    if (changed && !same) return mark(formatValue(v)); // it was null
     const parts = v.keys.map((k, i) => `.${k} = ${formatValue(v.vals[i], same && prev.keys.includes(k) ? prev.get(k) : undefined)}`);
     return `.{ ${parts.join(", ")} }`;
   }
@@ -117,6 +118,7 @@ export function formatValue(v, prev) {
   if (v instanceof Fn) {
     if (v.items.length === 0) return mark(".{}");
     const same = prev instanceof Fn && prev.items.length === v.items.length;
+    if (changed && !same) return mark(formatValue(v));
     const parts = [];
     for (let i = 0; i < v.items.length; ) {
       let j = i + 1;

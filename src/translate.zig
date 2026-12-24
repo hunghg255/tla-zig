@@ -267,6 +267,19 @@ pub const Translator = struct {
         return a;
     }
 
+    /// `T` for `?T`: what a literal in its place is.
+    fn inside(ty: Type) Type {
+        return if (ty == .optional) ty.optional.* else ty;
+    }
+
+    /// The condition of `if (opt) |x|`.
+    fn notNull(self: *Translator, opt: Sym, node: Node) !Sym {
+        if (opt.ty != .optional) return self.fail(node, "`if (x) |v|` needs an optional", .{});
+        self.uses_null = true;
+        if (std.mem.eql(u8, opt.expr, "NULL")) return self.boolSym(false);
+        return .{ .expr = try self.print("({s} # NULL)", .{opt.expr}), .ty = .bool };
+    }
+
     /// Wraps `s` in a range check for `ty`, as Zig's safety checks do.
     fn checkRange(self: *Translator, s: Sym, ty: Type, checks: *Checks, msg: []const u8, node: Node) !Sym {
         if (ty != .int) return s;
@@ -381,7 +394,7 @@ pub const Translator = struct {
                     if (w == .enum_type) ty = w;
                     if (w == .optional and w.optional.* == .enum_type) ty = w.optional.*;
                     // `coerce` makes it a union.
-                    if (self.unionTag(w)) |e| ty = .{ .enum_type = e };
+                    if (self.unionTag(inside(w))) |e| ty = .{ .enum_type = e };
                 }
                 return .{ .expr = try self.quote(field), .ty = ty };
             },
@@ -411,7 +424,7 @@ pub const Translator = struct {
                 if (inner.ty != .optional) return self.fail(node, "`.?` needs an optional", .{});
                 self.uses_null = true;
                 try checks.append(self.a, try self.assertText(try self.print("{s} # NULL", .{inner.expr}), "attempt to use null value", node));
-                return .{ .expr = inner.expr, .ty = inner.ty.optional.* };
+                return .{ .expr = inner.expr, .ty = inner.ty.optional.*, .hist = inner.hist };
             },
             .bool_not => {
                 const s = try self.expr(p, t.nodeData(node).node, .bool, checks);
@@ -449,7 +462,7 @@ pub const Translator = struct {
                 // In an action TLC explores both sides of `\/`, so it would
                 // evaluate `v[p]` in `p >= 3 or v[p] == 0` even for p = 3. When
                 // the right side can fail, an `IF` keeps Zig's short circuit.
-                if (!is_and and mayFail(r.expr)) return .{ .expr = try self.print("(IF {s} THEN TRUE ELSE {s})", .{ l.expr, r.expr }), .ty = .bool };
+                if (!is_and and (inner.items.len > 0 or mayFail(r.expr))) return .{ .expr = try self.print("(IF {s} THEN TRUE ELSE {s})", .{ l.expr, r.expr }), .ty = .bool };
                 return .{ .expr = try self.print("({s} {s} {s})", .{ l.expr, if (is_and) "/\\" else "\\/", r.expr }), .ty = .bool };
             },
             .equal_equal, .bang_equal, .less_than, .greater_than, .less_or_equal, .greater_or_equal => return self.compare(p, node, checks),
@@ -466,12 +479,20 @@ pub const Translator = struct {
             },
             .if_simple, .@"if" => {
                 const fi = t.fullIf(node).?;
-                if (fi.payload_token != null) return self.fail(node, "`if` with a capture is only supported as a statement", .{});
                 const else_node = fi.ast.else_expr.unwrap() orelse return self.fail(node, "an `if` expression needs an `else`", .{});
-                const c = try self.expr(p, fi.ast.cond_expr, .bool, checks);
                 var c1: Checks = .empty;
                 var c2: Checks = .empty;
+                const saved = p.locals.items.len;
+                var c: Sym = undefined;
+                if (fi.payload_token) |pt| {
+                    if (fi.error_token != null) return self.fail(node, "`if` on an error union is not translated", .{});
+                    if (t.tokenTag(pt) == .asterisk) return self.fail(node, "a `|*x|` capture is only translated in a statement", .{});
+                    const opt = try self.expr(p, fi.ast.cond_expr, null, checks);
+                    c = try self.notNull(opt, node);
+                    try p.locals.append(self.a, .{ .name = t.tokenSlice(pt), .val = .{ .expr = opt.expr, .ty = opt.ty.optional.*, .hist = opt.hist }, .mutable = false });
+                } else c = try self.expr(p, fi.ast.cond_expr, .bool, checks);
                 const x = try self.expr(p, fi.ast.then_expr, want, &c1);
+                p.locals.shrinkRetainingCapacity(saved);
                 const y = try self.expr(p, else_node, want orelse x.ty, &c2);
                 if (c.boolean) |b| {
                     try checks.appendSlice(self.a, if (b) c1.items else c2.items);
@@ -498,7 +519,7 @@ pub const Translator = struct {
                         ty = .{ .array = .{ .len = ai.ast.elements.len, .child = child } };
                     } else ty = try self.typeOf(tn);
                 }
-                const at = ty orelse return self.fail(node, "tla-zig needs to know the array type here", .{});
+                const at = inside(ty orelse return self.fail(node, "tla-zig needs to know the array type here", .{}));
                 if (at != .array) return self.fail(node, "expected an array", .{});
                 if (ai.ast.elements.len != at.array.len) return self.fail(node, "array literal has the wrong length", .{});
                 var parts: std.ArrayList([]const u8) = .empty;
@@ -568,6 +589,7 @@ pub const Translator = struct {
     fn aliasValue(self: *Translator, p: *Path, al: Alias) !Sym {
         var v = if (al.is_state) |i| p.state[i] else lookupLocal(p, al.root).?.val;
         for (al.sel, 0..) |sel, k| v = try self.select(v, sel, if (k == al.sel.len - 1) al.ty else .unknown);
+        v.ty = al.ty; // `|*x|` on an optional: the same place, not optional
         return v;
     }
 
@@ -654,7 +676,7 @@ pub const Translator = struct {
         const si = t.fullStructInit(&buf, node).?;
         var ty: ?Type = want;
         if (si.ast.type_expr.unwrap()) |tn| ty = try self.typeOf(tn);
-        const st_ty = ty orelse return self.fail(node, "tla-zig needs to know the struct type here", .{});
+        const st_ty = inside(ty orelse return self.fail(node, "tla-zig needs to know the struct type here", .{}));
         if (st_ty == .array and si.ast.fields.len == 0 and st_ty.array.len == 0) return .{ .expr = "<<>>", .ty = st_ty };
         if (st_ty != .struct_type) return self.fail(node, "expected a struct", .{});
         const st = self.m.structs[st_ty.struct_type];
@@ -910,7 +932,7 @@ pub const Translator = struct {
             return self.checkRange(.{ .expr = e, .ty = ty }, ty, checks, "integer overflow", node);
         }
         if (std.mem.eql(u8, n, "@splat")) {
-            const ty = want orelse return self.fail(node, "tla-zig needs a result type for @splat", .{});
+            const ty = inside(want orelse return self.fail(node, "tla-zig needs a result type for @splat", .{}));
             if (ty != .array) return self.fail(node, "@splat is only translated for arrays", .{});
             const v = try self.expr(p, args[0], ty.array.child.*, checks);
             return .{ .expr = try self.print("[{s} \\in 0..{d} |-> {s}]", .{ try self.freshBound(), ty.array.len -| 1, v.expr }), .ty = ty };
@@ -1299,16 +1321,19 @@ pub const Translator = struct {
                 const fi = t.fullIf(node).?;
                 var checks: Checks = .empty;
                 var cond: Sym = undefined;
-                var capture: ?Sym = null;
+                var capture: ?Binding = null;
                 if (fi.payload_token) |pt| {
                     if (fi.error_token != null) return self.fail(node, "`if` on an error union is not translated", .{});
                     const opt = try self.expr(&p, fi.ast.cond_expr, null, &checks);
-                    if (opt.ty != .optional) return self.fail(node, "`if (x) |v|` needs an optional", .{});
-                    self.uses_null = true;
-                    cond = .{ .expr = try self.print("({s} # NULL)", .{opt.expr}), .ty = .bool };
-                    if (std.mem.eql(u8, opt.expr, "NULL")) cond = self.boolSym(false);
-                    if (t.tokenTag(pt) == .asterisk) return self.fail(node, "pointer captures are not translated", .{});
-                    capture = .{ .expr = opt.expr, .ty = opt.ty.optional.* };
+                    cond = try self.notNull(opt, node);
+                    const by_ptr = t.tokenTag(pt) == .asterisk;
+                    const ty = opt.ty.optional.*;
+                    capture = .{ .name = t.tokenSlice(if (by_ptr) pt + 1 else pt), .val = .{ .expr = opt.expr, .ty = ty, .hist = opt.hist }, .mutable = false };
+                    if (by_ptr) {
+                        var c1: Checks = .empty;
+                        const pl = try self.place(&p, fi.ast.cond_expr, &c1);
+                        capture.?.alias = .{ .root = pl.root, .is_state = pl.is_state, .sel = pl.sel, .ty = ty };
+                    }
                 } else {
                     cond = try self.expr(&p, fi.ast.cond_expr, .bool, &checks);
                 }
@@ -1319,7 +1344,7 @@ pub const Translator = struct {
                     var q = if (else_ok) try p.clone(self.a) else p;
                     if (cond.boolean == null) try q.conds.append(self.a, cond.expr);
                     const saved = q.locals.items.len;
-                    if (capture) |c| try q.locals.append(self.a, .{ .name = t.tokenSlice(fi.payload_token.?), .val = c, .mutable = false });
+                    if (capture) |c| try q.locals.append(self.a, c);
                     const r = try self.block(try self.single(q), fi.ast.then_expr);
                     for (r.items) |*x| x.locals.shrinkRetainingCapacity(@min(saved, x.locals.items.len));
                     try out.appendSlice(self.a, r.items);
@@ -1492,7 +1517,7 @@ pub const Translator = struct {
                 const after = try self.stmt(try self.single(none), rhs_node);
                 for (after.items) |q| try out.append(self.a, .{ .path = q, .val = .{ .expr = "<none>", .ty = .unknown } });
                 try p.conds.append(self.a, try self.print("{s} # NULL", .{opt.expr}));
-                try out.append(self.a, .{ .path = p, .val = .{ .expr = opt.expr, .ty = opt.ty.optional.* } });
+                try out.append(self.a, .{ .path = p, .val = .{ .expr = opt.expr, .ty = opt.ty.optional.*, .hist = opt.hist } });
                 return;
             }
         }
@@ -1578,7 +1603,9 @@ pub const Translator = struct {
             // A `*S` receiver keeps the method's changes, also on an error.
             if (ca.recv) |pl| if (q.status != .panicked) try self.store(&q, pl, q.self_out.?);
             q.self_out = null;
-            const v = q.ret orelse Sym{ .expr = "<void>", .ty = .void };
+            var v = q.ret orelse Sym{ .expr = "<void>", .ty = .void };
+            // `return 1` in a function that returns `?u8`.
+            if (f.ret == .optional) v.ty = f.ret;
             switch (q.status) {
                 .returned => q.status = .running,
                 .errored => {}, // `try` passes the error up
@@ -1651,6 +1678,16 @@ pub const Translator = struct {
                 };
             },
             .grouped_expression => return self.place(p, t.nodeData(node).node_and_token[0], checks),
+            // `x.?`: the same place, once it isn't null.
+            .unwrap_optional => {
+                var pl = try self.place(p, t.nodeData(node).node_and_token[0], checks);
+                if (pl.ty != .optional) return self.fail(node, "`.?` needs an optional", .{});
+                self.uses_null = true;
+                try checks.append(self.a, try self.assertText(try self.print("{s} # NULL", .{pl.current.expr}), "attempt to use null value", node));
+                pl.ty = pl.ty.optional.*;
+                pl.current.ty = pl.ty;
+                return pl;
+            },
             .deref => return self.place(p, t.nodeData(node).node, checks),
             else => return self.fail(node, "tla-zig can't assign to `{s}`", .{t.getNodeSource(node)}),
         }
@@ -1676,11 +1713,10 @@ pub const Translator = struct {
             inner.ty = pl.ty;
             val = try self.updated(root_val, pl.sel, inner);
         }
-        if (pl.is_state) |i| {
-            p.state[i] = val;
-        } else {
-            lookupLocal(p, pl.root).?.val = val;
-        }
+        // `x.? = v` leaves `x` an optional.
+        const root = if (pl.is_state) |i| &p.state[i] else &lookupLocal(p, pl.root).?.val;
+        val.ty = root.ty;
+        root.* = val;
     }
 
     fn assign(self: *Translator, p_in: Path, node: Node, out: *Paths) Error!void {
@@ -2209,6 +2245,7 @@ const TypeReader = struct {
             .optional_type => {
                 const child = try tr.a.create(Type);
                 child.* = try r.resolve(t.nodeData(node).node);
+                if (child.* == .optional) return tr.fail(node, "an optional of an optional is not translated", .{});
                 return .{ .optional = child };
             },
             .array_type => {

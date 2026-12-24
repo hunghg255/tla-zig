@@ -30,7 +30,7 @@ The translation refuses a method that also reads its receiver's variable by name
 
 ## Control flow
 
-- `if` and `else`, including `|v|` on optionals.
+- `if` and `else`, including `|v|` on optionals, and in a statement also `|*v|`.
 - Actions that return a value of any of these types; the value itself is dropped.
 - `switch`, as a statement and as an expression, with ranges and `else`, or covering every value without one. Prongs can capture `|x|`, and in a statement also `|*x|`.
 - `for` over arrays and constant ranges, and `while`, unrolled up to 64 times.
@@ -40,7 +40,7 @@ The translation refuses a method that also reads its receiver's variable by name
 
 - Arithmetic with Zig's overflow checks, wrapping (`+%`) and saturating (`+|`) operators.
 - `@as`, `@intCast`, `@truncate`, `@min`, `@max`, `@divTrunc`, `@divFloor`, `@mod`, `@rem`, `@intFromBool`, `@intFromEnum`, `@backingInt`, `@splat`.
-- `orelse`, `.?`, `std.math.maxInt` and `minInt`.
+- `orelse`, `.?` (also to write, `job.?.left -= 1`), `std.math.maxInt` and `minInt`.
 - Struct fields set to `undefined` and filled later.
 
 ## Calls and errors
@@ -53,7 +53,7 @@ The translation refuses a method that also reads its receiver's variable by name
 
 - generic types, and unions without a tag;
 - code in other files (paste it above your model to translate it);
-- slices and pointer parameters;
+- slices, pointer parameters, and an optional of an optional;
 - `catch |err|`, labeled blocks, recursion.
 
 ## How the translation works

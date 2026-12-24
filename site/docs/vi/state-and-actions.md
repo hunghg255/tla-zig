@@ -21,7 +21,7 @@ Mỗi `pub var` là một biến trạng thái. Kiểu của nó quyết định
 
 [[code]]
 
-Trạng thái có thể là `bool`, số nguyên, enum, optional, mảng, struct hoặc tagged union, lồng nhau sâu tùy ý (optional chỉ chứa một giá trị đơn: `bool`, số nguyên hoặc enum). Xem [Các giá trị tla-zig thử](doc:values).
+Trạng thái có thể là `bool`, số nguyên, enum, optional, mảng, struct hoặc tagged union, lồng nhau sâu tùy ý, như `?Job` hoặc `[4]?Conn`. Xem [Các giá trị tla-zig thử](doc:values).
 
 Tagged union là trạng thái như mọi kiểu khác, và nói rõ hơn struct gồm nhiều optional rằng dữ liệu nào tồn tại khi nào:
 

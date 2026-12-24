@@ -48,8 +48,7 @@ Choose narrow types (`u2`, an enum) so the
 values that matter are tried.
 
 State may be a struct or a tagged union (`union(enum)`; reading an inactive
-field is a panic; `?Union` is not supported, so add an empty field such as
-`idle`). Structs and unions declared in the model file, and their
+field is a panic), or an optional of one (`?Job`). Structs and unions declared in the model file, and their
 methods (`self: S`, `*const S`, `*S`, `Self = @This()`), work in both
 engines; they become TLA+ records and tuples. Structs from other files or std
 (`std.EnumSet`, `std.bit_set.IntegerBitSet`, a vendored ring buffer) work in

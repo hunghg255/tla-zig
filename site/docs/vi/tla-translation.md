@@ -28,7 +28,7 @@ Bản dịch từ chối method vừa đọc biến của receiver bằng tên, 
 
 ## Luồng điều khiển
 
-- `if` và `else`, kể cả `|v|` trên optional.
+- `if` và `else`, kể cả `|v|` trên optional, và trong câu lệnh thì cả `|*v|`.
 - Action trả về giá trị thuộc các kiểu này; bản thân giá trị bị bỏ đi.
 - `switch`, dưới dạng câu lệnh và biểu thức, có khoảng và `else`, hoặc không có `else` nhưng bao hết mọi giá trị. Các nhánh có thể bắt giá trị bằng `|x|`, và trong câu lệnh thì cả `|*x|`.
 - `for` trên mảng và khoảng hằng, và `while`, được trải ra tối đa 64 lần.
@@ -38,7 +38,7 @@ Bản dịch từ chối method vừa đọc biến của receiver bằng tên, 
 
 - Số học với kiểm tra tràn của Zig, toán tử quay vòng (`+%`) và bão hòa (`+|`).
 - `@as`, `@intCast`, `@truncate`, `@min`, `@max`, `@divTrunc`, `@divFloor`, `@mod`, `@rem`, `@intFromBool`, `@intFromEnum`, `@backingInt`, `@splat`.
-- `orelse`, `.?`, `std.math.maxInt` và `minInt`.
+- `orelse`, `.?` (cả khi ghi, `job.?.left -= 1`), `std.math.maxInt` và `minInt`.
 - Trường struct đặt là `undefined` rồi điền sau.
 
 ## Lời gọi và error
@@ -51,7 +51,7 @@ Bản dịch từ chối method vừa đọc biến của receiver bằng tên, 
 
 - kiểu generic, và union không có tag;
 - code ở file khác (dán nó lên trên model để dịch);
-- slice và tham số con trỏ;
+- slice, tham số con trỏ, và optional của optional;
 - `catch |err|`, block có nhãn, đệ quy.
 
 ## Bản dịch hoạt động thế nào

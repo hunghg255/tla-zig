@@ -25,7 +25,7 @@ pub var holder: ?Worker = null;
 pub var in_critical: [2]bool = .{ false, false };
 ```
 
-State can be a `bool`, an integer, an enum, an optional, an array, a struct or a tagged union, nested as deep as you like (an optional holds a single value: a `bool`, an integer or an enum). See [The values tla-zig tries](doc:values).
+State can be a `bool`, an integer, an enum, an optional, an array, a struct or a tagged union, nested as deep as you like, such as `?Job` or `[4]?Conn`. See [The values tla-zig tries](doc:values).
 
 A tagged union is state like any other type, and a union says better than a struct of optionals which data exists when:
 
