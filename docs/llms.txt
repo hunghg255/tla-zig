@@ -11,6 +11,8 @@
     tla-zig model.zig                  # native engine
     tla-zig --release model.zig        # faster on big state spaces
     tla-zig --engine both model.zig    # also TLC; needs Java + TLA2TOOLS_JAR
+    tla-zig --deadlock model.zig       # also report states where nothing can happen
+    tla-zig a_model.zig b_model.zig    # several models
     tla-zig --explain model.zig        # what tla-zig found in the file
     tla-zig --emit-tla out/ model.zig  # write out/model.tla and out/model.cfg
 
@@ -23,31 +25,39 @@ Put the model in its own file (e.g. `cache_model.zig`) next to the code; it
 may `@import` the real code.
 
 - `pub var x: T = v;` is state. `= undefined` starts from every value of T.
-- `pub fn f(args) void` / `!void` is an action. tla-zig calls it with every
-  value of its arguments from every reachable state. A call that changes no
-  state is not a step, so an early `return` is a guard.
+- `pub fn f(args) T`, for any T, is an action (unless it is a rule,
+  below). tla-zig calls it with every value of its arguments from every
+  reachable state. A call that changes no state is not a step, so an early
+  `return` is a guard.
 - `pub fn rule() bool` is checked in every state.
 - `pub fn init(args) void` builds the initial states.
 - A panic is a bug: overflow, out-of-bounds, unreachable,
   std.debug.assert, @panic, `.?` on null, division by zero.
 - `return error.X` keeps the state your code left (real Zig semantics), so
   a missing `errdefer` shows up.
+- Read the `Note:` lines of a run: they name functions that never ran or never
+  changed state, and `bool` functions with parameters that may be meant as
+  rules. Any of these can make a pass meaningless.
+- A rule must not change state (exit status 3).
 - Non-pub functions are helpers.
 
 Values tried: bool both; u0..u3 / i1..i3 every value; wider ints 0..3 or
 -3..3; enums every field; ?T adds null; [N]T every combination; structs
-every combination of fields. Choose narrow types (`u2`, an enum) so the
+every combination of fields; tagged unions every payload of every field.
+Choose narrow types (`u2`, an enum) so the
 values that matter are tried.
 
-State may be a struct. Structs declared in the model file, and their
+State may be a struct or a tagged union (`union(enum)`; reading an inactive
+field is a panic), or an optional of one (`?Job`). Structs and unions declared in the model file, and their
 methods (`self: S`, `*const S`, `*S`, `Self = @This()`), work in both
-engines; they become TLA+ records. Structs from other files or std
+engines; they become TLA+ records and tuples. Structs from other files or std
 (`std.EnumSet`, `std.bit_set.IntegerBitSet`, a vendored ring buffer) work in
-the native engine: import the real code and call it from actions. Don't let a
-`*S` method read its receiver's state variable by name, and call `*S`
-methods in their own statement, or the translation refuses the file.
+the native engine: import the real code and call it from actions. Don't call a
+function that writes through a pointer inside another call's arguments, or
+the translation refuses the file; `if (q.pop()) |v|`, `while (q.pop()) |v|` and `if (!q.push(v))` are fine.
 The translation also handles `const assert = std.debug.assert;`, type
-aliases, functions inside enums, and local pointers (`const n = &nodes[i];`).
+aliases, functions inside enums, pointer and slice parameters, and
+local ones (`const n = &nodes[i];`), but not pointers kept in state.
 To translate code from another file, paste it above the model.
 
 To check real code, write a harness that imports it and offers each message
@@ -75,6 +85,9 @@ Future properties and fairness go in one declaration:
   and `Where it panicked:` with the line in the model.
 - `Temporal property P ... was violated` then a lasso ending in
   `Back to state k` (a loop) or `Stuttering` (nothing happens again).
+- `Error: Deadlock reached` (with --deadlock): nothing can change this state. A
+  model that is meant to finish has such a state too.
+- `f() did not return after 10 s`: an endless loop, with the calls that lead to it.
 - `Both engines agree` (with --engine both). A disagreement is a tla-zig bug.
 
 Show the user each violation with its steps before changing any code. A pass

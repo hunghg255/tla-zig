@@ -1,0 +1,42 @@
+<main id="main" class="play">
+  <section class="play-editor" aria-label="Model">
+    <div class="play-bar">
+      <label class="play-pick">
+        <span class="sr">{{example}}</span>
+        <select id="example"></select>
+      </label>
+      <span class="play-file" id="file-name">tickets.zig</span>
+      <span class="play-spacer"></span>
+      <button type="button" class="button quiet small" id="share">{{share}}</button>
+      <button type="button" class="button small" id="run" title="{{run}} (Ctrl+Enter)">{{run}}</button>
+    </div>
+    <div class="editor" id="editor">
+      <div class="editor-gutter" id="gutter" aria-hidden="true"></div>
+      <div class="editor-body">
+        <pre class="editor-view" aria-hidden="true"><code id="view"></code></pre>
+        <textarea id="code" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="{{model}}"></textarea>
+      </div>
+    </div>
+  </section>
+
+  <section class="play-output" aria-label="{{result}}">
+    <div class="play-tabs" role="tablist">
+      <button type="button" role="tab" id="tab-result" aria-selected="true" aria-controls="panel-result">{{result}}</button>
+      <button type="button" role="tab" id="tab-chart" aria-selected="false" aria-controls="panel-chart">{{statechart}}</button>
+      <button type="button" role="tab" id="tab-tla" aria-selected="false" aria-controls="panel-tla">TLA+</button>
+      <button type="button" role="tab" id="tab-help" aria-selected="false" aria-controls="panel-help">{{howItRuns}}</button>
+    </div>
+    <div class="play-panel" id="panel-result" role="tabpanel" aria-labelledby="tab-result" aria-live="polite">
+      <p class="play-empty">{{emptyResult}}</p>
+    </div>
+    <div class="play-panel chart-panel" id="panel-chart" role="tabpanel" aria-labelledby="tab-chart" hidden>
+      <p class="play-empty">{{emptyChart}}</p>
+    </div>
+    <div class="play-panel" id="panel-tla" role="tabpanel" aria-labelledby="tab-tla" hidden>
+      <p class="play-empty">{{emptyTla}}</p>
+    </div>
+    <div class="play-panel prose" id="panel-help" role="tabpanel" aria-labelledby="tab-help" hidden>
+{{help}}
+    </div>
+  </section>
+</main>

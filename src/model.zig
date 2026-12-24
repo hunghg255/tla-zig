@@ -17,9 +17,12 @@ pub const Type = union(enum) {
     void,
     /// `!void`, `E!void`
     error_void,
+    /// `error.Full`, or the `err` of `catch |err|`.
+    error_value,
     /// A type the translation can't name; only fine where its value is unused.
     unknown,
-    /// A struct declared in the model file: an index into `Model.structs`.
+    /// A struct or tagged union in the model file: an index into
+    /// `Model.structs`.
     struct_type: usize,
     /// A type only the native engine checks, such as a struct or a type
     /// from another file; holds the type's source text.
@@ -30,7 +33,7 @@ pub const Type = union(enum) {
 
     pub fn eql(a: Type, b: Type) bool {
         return switch (a) {
-            .bool, .comptime_int, .void, .error_void, .unknown => std.meta.activeTag(a) == std.meta.activeTag(b),
+            .bool, .comptime_int, .void, .error_void, .error_value, .unknown => std.meta.activeTag(a) == std.meta.activeTag(b),
             .native_only => |n| b == .native_only and std.mem.eql(u8, n, b.native_only),
             .int => |i| b == .int and b.int.signed == i.signed and b.int.bits == i.bits,
             .enum_type => |e| b == .enum_type and b.enum_type == e,
@@ -50,10 +53,17 @@ pub const Enum = struct {
     fields: []const []const u8,
     /// The integer value of each field, as `@intFromEnum` gives it.
     values: []const i128,
+    /// Where it is declared; null for the tag of a `union(enum)`.
+    node: ?Ast.Node.Index = null,
 };
 
+/// A struct, or a tagged union when `tag` is set.
 pub const Struct = struct {
     name: []const u8,
+    node: Ast.Node.Index,
+    /// For a union: its tag, an index into `Model.enums`. A field without a
+    /// payload has the type `void`.
+    tag: ?usize = null,
     fields: []const Field,
     /// False when a field has a type tla-zig can't translate: the struct is
     /// then left to the native engine.
@@ -92,22 +102,50 @@ pub const StateVar = struct {
 
 pub const Param = struct {
     name: []const u8,
+    /// For a pointer or slice: the type it points to, or of its elements.
     ty: Type,
+    ptr: Ptr = .none,
+
+    pub const Ptr = enum {
+        none,
+        /// `*const T`, `*T`
+        one_const,
+        one,
+        /// `[]const T`, `[]T`
+        slice_const,
+        slice,
+
+        pub fn text(p: Ptr) []const u8 {
+            return switch (p) {
+                .none => "",
+                .one_const => "*const ",
+                .one => "*",
+                .slice_const => "[]const ",
+                .slice => "[]",
+            };
+        }
+    };
 };
 
 pub const Function = struct {
     name: []const u8,
     is_pub: bool,
     params: []const Param,
+    /// For a function that can return an error, what it returns otherwise.
     ret: Type,
+    ret_error: bool = false,
     body: Ast.Node.Index,
     node: Ast.Node.Index,
     /// For a method: the struct it is declared in.
     owner: ?usize = null,
     /// For a function declared inside an enum: that enum.
     enum_owner: ?usize = null,
-    /// A method whose first parameter is `*S`: calls change the receiver.
-    self_ptr: bool = false,
+
+    /// Whether a call may change what its arguments point to.
+    pub fn writesArgs(f: Function) bool {
+        for (f.params) |p| if (p.ptr == .one or p.ptr == .slice) return true;
+        return false;
+    }
 };
 
 pub const PropertyKind = enum { eventually, always_eventually, eventually_always, leads_to };
@@ -126,6 +164,24 @@ pub const Config = struct {
     properties: []const Property = &.{},
 };
 
+/// A `pub fn` that nothing calls, because its arguments can't be listed.
+/// Left unsaid, a model passes without that function ever running.
+pub const Skipped = struct {
+    name: []const u8,
+    line: usize,
+    why: Why,
+
+    pub const Why = enum { generic, no_values, too_many };
+
+    pub fn reason(s: Skipped) []const u8 {
+        return switch (s.why) {
+            .generic => "it is generic, so its parameters have no list of values",
+            .no_values => "a parameter has no finite list of values",
+            .too_many => std.fmt.comptimePrint("it has more than {d} lists of arguments", .{max_value_combos}),
+        };
+    }
+};
+
 pub const Model = struct {
     tree: *const Ast,
     path: []const u8,
@@ -139,6 +195,7 @@ pub const Model = struct {
     actions: []const usize,
     invariants: []const usize,
     init_fn: ?usize,
+    skipped: []const Skipped = &.{},
 
     pub fn findFn(m: *const Model, name: []const u8) ?usize {
         for (m.fns, 0..) |f, i| if (f.owner == null and f.enum_owner == null and std.mem.eql(u8, f.name, name)) return i;
@@ -196,7 +253,18 @@ pub const Error = error{ ModelError, OutOfMemory };
 fn isStructDecl(t: *const Ast, node: Ast.Node.Index) bool {
     var buf: [2]Ast.Node.Index = undefined;
     const cd = t.fullContainerDecl(&buf, node) orelse return false;
-    return t.tokenTag(cd.ast.main_token) == .keyword_struct;
+    return switch (t.tokenTag(cd.ast.main_token)) {
+        .keyword_struct, .keyword_union => true,
+        else => false,
+    };
+}
+
+/// `U` in `std.meta.Tag(U)`.
+pub fn tagOfArg(t: *const Ast, node: Ast.Node.Index) ?Ast.Node.Index {
+    var buf: [1]Ast.Node.Index = undefined;
+    const call = t.fullCall(&buf, node) orelse return null;
+    if (call.ast.params.len != 1 or !std.mem.eql(u8, t.getNodeSource(call.ast.fn_expr), "std.meta.Tag")) return null;
+    return call.ast.params[0];
 }
 
 const Reader = struct {
@@ -238,6 +306,37 @@ const Reader = struct {
         }
     }
 
+    /// Why a function that returns a value can't be called, if it can't. A
+    /// type this file doesn't show may be fine for the native engine, so
+    /// only slices, pointers and floats are ruled out here.
+    fn unlistable(r: *Reader, m: *const Model, f: Function, proto: Ast.full.FnProto) Error!?Skipped.Why {
+        var n: usize = 1;
+        for (f.params) |p| {
+            if (p.ty == .native_only or p.ptr != .none) continue;
+            n = @min(max_value_combos + 1, n * domainSize(m, p.ty));
+        }
+        var it = proto.iterate(r.tree);
+        while (it.next()) |p| if (r.noValues(p.type_expr.?, 0)) return .no_values;
+        return if (n > max_value_combos) .too_many else null;
+    }
+
+    fn noValues(r: *Reader, node: Ast.Node.Index, depth: u32) bool {
+        const t = r.tree;
+        if (depth > 8) return false;
+        if (t.fullPtrType(node) != null) return true;
+        switch (t.nodeTag(node)) {
+            .optional_type => return r.noValues(t.nodeData(node).node, depth + 1),
+            .array_type, .array_type_sentinel => return r.noValues(t.arrayType(node).ast.elem_type, depth + 1),
+            .identifier => {
+                const name = t.tokenSlice(t.nodeMainToken(node));
+                if (name[0] == 'f') if (std.fmt.parseInt(u16, name[1..], 10)) |_| return true else |_| {};
+                for (r.consts.items) |c| if (std.mem.eql(u8, c.name, name)) return r.noValues(c.node, depth + 1);
+                return false;
+            },
+            else => return false,
+        }
+    }
+
     /// The type of a state variable. A type the translation doesn't know is
     /// left to the native engine, which reports it if it can't check it.
     fn stateType(r: *Reader, node: Ast.Node.Index) Error!Type {
@@ -247,8 +346,47 @@ const Reader = struct {
         };
     }
 
+    /// The type of an enum, struct or union written in place, as in
+    /// `active: struct { owner: u2 }`.
+    fn inPlace(r: *Reader, node: Ast.Node.Index) Error!Type {
+        for (r.enums.items, 0..) |e, i| if (e.node == node) return .{ .enum_type = i };
+        if (!isStructDecl(r.tree, node)) {
+            const e = try r.enumDecl("enum", node) orelse
+                return r.fail(node, "tla-zig can't check values of this type", .{});
+            try r.enums.append(r.a, e);
+            return .{ .enum_type = r.enums.items.len - 1 };
+        }
+        const i = for (r.structs.items, 0..) |x, i| {
+            if (x.node == node) break i;
+        } else blk: {
+            var buf: [2]Ast.Node.Index = undefined;
+            const kind = r.tree.tokenSlice(r.tree.fullContainerDecl(&buf, node).?.ast.main_token);
+            try r.structs.append(r.a, .{ .name = kind, .node = node, .fields = &.{}, .ok = false });
+            break :blk r.structs.items.len - 1;
+        };
+        try r.readStruct(i);
+        const x = r.structs.items[i];
+        if (!x.ok) return r.fail(node, "{s}", .{x.why});
+        return .{ .struct_type = i };
+    }
+
+    fn readStruct(r: *Reader, i: usize) Error!void {
+        const x = r.structs.items[i];
+        if (x.ok) return;
+        // Reading it can add in-place types, which moves the list.
+        const read_now = try r.structDecl(x.name, x.node);
+        r.structs.items[i] = read_now;
+    }
+
     pub fn resolveType(r: *Reader, node: Ast.Node.Index) Error!Type {
         const t = r.tree;
+        var cbuf: [2]Ast.Node.Index = undefined;
+        if (t.fullContainerDecl(&cbuf, node) != null) return r.inPlace(node);
+        if (tagOfArg(t, node)) |arg| {
+            const ty = try r.resolveType(arg);
+            if (ty == .struct_type) if (r.structs.items[ty.struct_type].tag) |e| return .{ .enum_type = e };
+            return r.fail(node, "std.meta.Tag needs a tagged union", .{});
+        }
         switch (t.nodeTag(node)) {
             .identifier => {
                 const name = t.tokenSlice(t.nodeMainToken(node));
@@ -273,14 +411,16 @@ const Reader = struct {
                     }
                 };
                 for (r.structs.items, 0..) |x, i| if (std.mem.eql(u8, x.name, name)) {
-                    if (!x.ok) return r.fail(node, "tla-zig can't translate struct `{s}`: {s}", .{ name, x.why });
+                    if (!x.ok) return r.fail(node, "tla-zig can't translate `{s}`: {s}", .{ name, x.why });
                     return .{ .struct_type = i };
                 };
-                return r.fail(node, "tla-zig can't check values of type `{s}`; use bool, an integer type, an enum declared in this file, an optional or an array", .{name});
+                return r.fail(node, "tla-zig can't check values of type `{s}`; use bool, an integer type, an enum, a struct or a tagged union declared in this file, an optional or an array", .{name});
             },
             .optional_type => {
                 const child = try r.a.create(Type);
                 child.* = try r.resolveType(t.nodeData(node).node);
+                // Both nulls would be the same value.
+                if (child.* == .optional) return r.fail(node, "tla-zig can't translate an optional of an optional", .{});
                 return .{ .optional = child };
             },
             .array_type => {
@@ -319,11 +459,37 @@ const Reader = struct {
             try values.append(r.a, next);
             next += 1;
         }
-        return .{ .name = name, .fields = fields.items, .values = values.items };
+        return .{ .name = name, .fields = fields.items, .values = values.items, .node = node };
     }
 
     /// A function declared at the top of the file. `null` for one tla-zig
     /// skips: generic, or a helper with a type it doesn't know.
+    fn returnType(r: *Reader, node: Ast.Node.Index) Error!struct { Type, bool } {
+        const t = r.tree;
+        // `!T` is T after a `!`; `E!T` is one node.
+        const inferred = t.tokenTag(t.firstToken(node) - 1) == .bang;
+        const full = t.nodeTag(node) == .error_union;
+        const payload = if (full) t.nodeData(node).node_and_node[1] else node;
+        const ty = r.resolveType(payload) catch |err| switch (err) {
+            error.ModelError => Type.unknown,
+            else => return err,
+        };
+        return .{ ty, inferred or full };
+    }
+
+    /// The type of a parameter, also `*T`, `*const T`, `[]T` and `[]const T`.
+    fn paramType(r: *Reader, node: Ast.Node.Index) Error!struct { Type, Param.Ptr } {
+        const pt = r.tree.fullPtrType(node) orelse return .{ try r.resolveType(node), .none };
+        if (pt.ast.sentinel != .none) return r.fail(node, "sentinel-terminated pointers are not translated", .{});
+        const is_const = pt.const_token != null;
+        const ptr: Param.Ptr = switch (pt.size) {
+            .one => if (is_const) .one_const else .one,
+            .slice => if (is_const) .slice_const else .slice,
+            else => return r.fail(node, "this kind of pointer is not translated", .{}),
+        };
+        return .{ try r.resolveType(pt.ast.child_type), ptr };
+    }
+
     fn readFn(r: *Reader, decl: Ast.Node.Index, config: Config) Error!?Function {
         const t = r.tree;
         var buf: [1]Ast.Node.Index = undefined;
@@ -336,32 +502,29 @@ const Reader = struct {
         while (it.next()) |p| {
             const ty_node = p.type_expr orelse return null;
             const pname = if (p.name_token) |tok| t.tokenSlice(tok) else "_";
-            const ty = r.resolveType(ty_node) catch |err| switch (err) {
+            const ty, const ptr = r.paramType(ty_node) catch |err| switch (err) {
                 error.ModelError => if (proto.visib_token != null and !contains(config.ignore, name))
-                    Type{ .native_only = r.slice(ty_node) }
+                    .{ Type{ .native_only = r.slice(ty_node) }, .none }
                 else
                     return null,
                 else => return err,
             };
-            try params.append(r.a, .{ .name = pname, .ty = ty });
+            try params.append(r.a, .{ .name = pname, .ty = ty, .ptr = ptr });
         }
         const ret_node = proto.ast.return_type.unwrap() orelse return null;
-        const ret: Type = r.resolveType(ret_node) catch |err| switch (err) {
-            error.ModelError => .unknown,
-            else => return err,
-        };
+        const ret, const ret_error = try r.returnType(ret_node);
         return .{
             .name = name,
             .is_pub = proto.visib_token != null,
             .params = params.items,
             .ret = ret,
+            .ret_error = ret_error,
             .body = body,
             .node = decl,
         };
     }
 
-    /// A function declared inside struct `owner`. The first parameter may
-    /// be `*S` or `*const S` (or `*Self`). `null` when a type is unknown:
+    /// A function declared inside struct `owner`. `null` when a type is unknown:
     /// calls to it then don't translate.
     fn readMethod(r: *Reader, decl: Ast.Node.Index, owner_ty: Type) Error!?Function {
         const t = r.tree;
@@ -370,41 +533,28 @@ const Reader = struct {
         const proto = t.fullFnProto(&buf, proto_node).?;
         const name_tok = proto.name_token orelse return null;
         var params: std.ArrayList(Param) = .empty;
-        var self_ptr = false;
         var it = proto.iterate(t);
-        var i: usize = 0;
-        while (it.next()) |p| : (i += 1) {
+        while (it.next()) |p| {
             const ty_node = p.type_expr orelse return null;
             const pname = if (p.name_token) |tok| t.tokenSlice(tok) else "_";
-            var tn = ty_node;
-            if (t.fullPtrType(ty_node)) |pt| {
-                if (i != 0) return null;
-                if (pt.size != .one) return null;
-                tn = pt.ast.child_type;
-                self_ptr = pt.const_token == null;
-            }
-            const ty = r.resolveType(tn) catch |err| switch (err) {
+            const ty, const ptr = r.paramType(ty_node) catch |err| switch (err) {
                 error.ModelError => return null,
                 else => return err,
             };
-            if (tn != ty_node and !ty.eql(owner_ty)) return null;
-            try params.append(r.a, .{ .name = pname, .ty = ty });
+            try params.append(r.a, .{ .name = pname, .ty = ty, .ptr = ptr });
         }
         const ret_node = proto.ast.return_type.unwrap() orelse return null;
-        const ret: Type = r.resolveType(ret_node) catch |err| switch (err) {
-            error.ModelError => .unknown,
-            else => return err,
-        };
+        const ret, const ret_error = try r.returnType(ret_node);
         return .{
             .name = t.tokenSlice(name_tok),
             .is_pub = proto.visib_token != null,
             .params = params.items,
             .ret = ret,
+            .ret_error = ret_error,
             .body = body,
             .node = decl,
             .owner = if (owner_ty == .struct_type) owner_ty.struct_type else null,
             .enum_owner = if (owner_ty == .enum_type) owner_ty.enum_type else null,
-            .self_ptr = self_ptr,
         };
     }
 
@@ -415,6 +565,9 @@ const Reader = struct {
         var fields: std.ArrayList(Struct.Field) = .empty;
         var ok = true;
         var why: []const u8 = "";
+        const is_union = t.tokenTag(cd.ast.main_token) == .keyword_union;
+        var tag_names: std.ArrayList([]const u8) = .empty;
+        var tag_values: std.ArrayList(i128) = .empty;
         var self_names: std.ArrayList([]const u8) = .empty;
         for (cd.ast.members) |member| {
             if (t.fullVarDecl(member)) |vd| {
@@ -423,16 +576,33 @@ const Reader = struct {
                     try self_names.append(r.a, t.tokenSlice(vd.ast.mut_token + 1));
                 continue;
             }
-            const cf = t.fullContainerField(member) orelse continue;
+            var cf = t.fullContainerField(member) orelse continue;
             if (cf.comptime_token != null) continue;
+            if (is_union) {
+                cf.convertToNonTupleLike(t);
+                const last: i128 = if (tag_values.items.len > 0) tag_values.items[tag_values.items.len - 1] else -1;
+                const value = if (cf.ast.value_expr.unwrap()) |v| r.intLiteral(v) orelse {
+                    ok = false;
+                    why = "its tag values must be number literals";
+                    continue;
+                } else last + 1;
+                try tag_names.append(r.a, t.tokenSlice(cf.ast.main_token));
+                try tag_values.append(r.a, value);
+                if (cf.ast.type_expr.unwrap() == null) {
+                    try fields.append(r.a, .{ .name = t.tokenSlice(cf.ast.main_token), .ty = .void, .default = null });
+                    continue;
+                }
+            }
             const type_node = cf.ast.type_expr.unwrap() orelse {
                 ok = false;
                 why = "a field has no type";
                 continue;
             };
             var d: Diagnostic = .{};
-            var sub: Reader = .{ .a = r.a, .tree = r.tree, .diag = &d, .enums = r.enums, .structs = r.structs, .consts = r.consts };
-            const ty = sub.resolveType(type_node) catch |err| switch (err) {
+            const outer = r.diag;
+            r.diag = &d;
+            defer r.diag = outer;
+            const ty = r.resolveType(type_node) catch |err| switch (err) {
                 error.ModelError => {
                     if (ok) why = try std.fmt.allocPrint(r.a, "field `{s}`: {s}", .{ t.tokenSlice(cf.ast.main_token), d.message });
                     ok = false;
@@ -440,9 +610,29 @@ const Reader = struct {
                 },
                 else => return err,
             };
-            try fields.append(r.a, .{ .name = t.tokenSlice(cf.ast.main_token), .ty = ty, .default = cf.ast.value_expr.unwrap() });
+            try fields.append(r.a, .{ .name = t.tokenSlice(cf.ast.main_token), .ty = ty, .default = if (is_union) null else cf.ast.value_expr.unwrap() });
         }
-        return .{ .name = name, .fields = fields.items, .ok = ok, .self_names = self_names.items, .why = why };
+        var tag: ?usize = null;
+        if (is_union and ok) {
+            if (cd.ast.enum_token != null) {
+                // `union(enum)`: the tag is an enum of its own.
+                try r.enums.append(r.a, .{ .name = "enum", .fields = tag_names.items, .values = tag_values.items });
+                tag = r.enums.items.len - 1;
+            } else if (cd.ast.arg.unwrap()) |arg| {
+                const ty = r.resolveType(arg) catch |err| switch (err) {
+                    error.ModelError => Type.unknown,
+                    else => return err,
+                };
+                if (ty == .enum_type) tag = ty.enum_type else {
+                    ok = false;
+                    why = "its tag must be an enum declared in this file";
+                }
+            } else {
+                ok = false;
+                why = "it has no tag, so its active field is unknown; write `union(enum)`";
+            }
+        }
+        return .{ .name = name, .node = node, .tag = tag, .fields = fields.items, .ok = ok, .self_names = self_names.items, .why = why };
     }
 
     fn intLiteral(r: *Reader, node: Ast.Node.Index) ?i128 {
@@ -532,8 +722,6 @@ pub fn read(a: Allocator, tree: *const Ast, path: []const u8, diag: *Diagnostic)
 
     // First pass: enums, structs and constants, so types can name them.
     var config_node: ?Ast.Node.Index = null;
-    var struct_nodes: std.ArrayList(Ast.Node.Index) = .empty;
-    var enum_nodes: std.ArrayList(Ast.Node.Index) = .empty;
     for (t.rootDecls()) |decl| {
         const vd = t.fullVarDecl(decl) orelse continue;
         if (t.tokenTag(vd.ast.mut_token) != .keyword_const) continue;
@@ -545,12 +733,10 @@ pub fn read(a: Allocator, tree: *const Ast, path: []const u8, diag: *Diagnostic)
         }
         if (try r.enumDecl(name, init_node)) |e| {
             try r.enums.append(a, e);
-            try enum_nodes.append(a, init_node);
             continue;
         }
         if (isStructDecl(t, init_node)) {
-            try r.structs.append(a, .{ .name = name, .fields = &.{}, .ok = false });
-            try struct_nodes.append(a, init_node);
+            try r.structs.append(a, .{ .name = name, .node = init_node, .fields = &.{}, .ok = false });
             continue;
         }
         try r.consts.append(a, .{ .name = name, .node = init_node, .ty = vd.ast.type_node.unwrap() });
@@ -558,12 +744,9 @@ pub fn read(a: Allocator, tree: *const Ast, path: []const u8, diag: *Diagnostic)
 
     // Struct fields, once every struct's name is known. A struct whose
     // field names a struct declared below it is read on a later round.
-    var round: usize = 0;
-    while (round <= struct_nodes.items.len) : (round += 1) {
-        for (struct_nodes.items, 0..) |n, i| {
-            if (r.structs.items[i].ok) continue;
-            r.structs.items[i] = try r.structDecl(r.structs.items[i].name, n);
-        }
+    const named = r.structs.items.len;
+    for (0..named + 1) |_| {
+        for (0..named) |i| try r.readStruct(i);
     }
 
     const config: Config = if (config_node) |n| try r.readConfig(n) else .{};
@@ -595,10 +778,11 @@ pub fn read(a: Allocator, tree: *const Ast, path: []const u8, diag: *Diagnostic)
     }
 
     // Methods of the structs the translation can handle.
-    for (struct_nodes.items, 0..) |n, si| {
+    var si: usize = 0;
+    while (si < r.structs.items.len) : (si += 1) {
         if (!r.structs.items[si].ok) continue;
         var buf: [2]Ast.Node.Index = undefined;
-        const cd = t.fullContainerDecl(&buf, n).?;
+        const cd = t.fullContainerDecl(&buf, r.structs.items[si].node).?;
         r.this = si;
         defer r.this = null;
         for (cd.ast.members) |member| {
@@ -607,9 +791,10 @@ pub fn read(a: Allocator, tree: *const Ast, path: []const u8, diag: *Diagnostic)
         }
     }
     // Functions declared inside enums.
-    for (enum_nodes.items, 0..) |n, ei| {
+    var ei: usize = 0;
+    while (ei < r.enums.items.len) : (ei += 1) {
         var buf: [2]Ast.Node.Index = undefined;
-        const cd = t.fullContainerDecl(&buf, n).?;
+        const cd = t.fullContainerDecl(&buf, r.enums.items[ei].node orelse continue).?;
         for (cd.ast.members) |member| {
             if (t.nodeTag(member) != .fn_decl) continue;
             if (try r.readMethod(member, .{ .enum_type = ei })) |f| try fns.append(a, f);
@@ -633,19 +818,49 @@ pub fn read(a: Allocator, tree: *const Ast, path: []const u8, diag: *Diagnostic)
     // Classify the public functions exactly as the native engine does.
     var actions: std.ArrayList(usize) = .empty;
     var invariants: std.ArrayList(usize) = .empty;
-    for (m.fns, 0..) |f, i| {
-        if (!f.is_pub or f.owner != null or f.enum_owner != null) continue;
-        if (std.mem.eql(u8, f.name, "init")) {
-            m.init_fn = i;
+    var skipped: std.ArrayList(Skipped) = .empty;
+    for (t.rootDecls()) |decl| {
+        if (t.nodeTag(decl) != .fn_decl) continue;
+        var buf: [1]Ast.Node.Index = undefined;
+        const proto = t.fullFnProto(&buf, t.nodeData(decl).node_and_node[0]).?;
+        if (proto.visib_token == null) continue;
+        const name = t.tokenSlice(proto.name_token orelse continue);
+        const at: ?usize = for (m.fns, 0..) |f, i| {
+            if (f.node == decl) break i;
+        } else null;
+        if (std.mem.eql(u8, name, "init")) {
+            m.init_fn = at;
             continue;
         }
-        if (std.mem.eql(u8, f.name, "main") or contains(config.ignore, f.name)) continue;
-        if (f.ret == .void or f.ret == .error_void) {
-            try actions.append(a, i);
-            continue;
+        if (std.mem.eql(u8, name, "main") or contains(config.ignore, name)) continue;
+        const ret = t.getNodeSource(proto.ast.return_type.unwrap() orelse continue);
+        // A type constructor, or a helper that always panics.
+        if (std.mem.eql(u8, ret, "type") or std.mem.eql(u8, ret, "noreturn") or std.mem.startsWith(u8, ret, "comptime_")) continue;
+
+        var why: ?Skipped.Why = null;
+        var it = proto.iterate(t);
+        while (it.next()) |p| {
+            if (p.type_expr == null) why = .generic;
+            if (p.comptime_noalias) |tok| {
+                if (t.tokenTag(tok) == .keyword_comptime) why = .generic;
+            }
         }
-        if (f.params.len == 0 and f.ret == .bool and !usedByConfig(config, f.name)) try invariants.append(a, i);
+        if (why == null) {
+            const i = at orelse continue;
+            const f = m.fns[i];
+            if (isRule(f)) {
+                if (!usedByConfig(config, name)) try invariants.append(a, i);
+                continue;
+            }
+            if (f.ret != .void) why = try r.unlistable(&m, f, proto);
+            if (why == null) {
+                try actions.append(a, i);
+                continue;
+            }
+        }
+        try skipped.append(a, .{ .name = name, .line = m.line(decl), .why = why.? });
     }
+    m.skipped = skipped.items;
     m.actions = actions.items;
     m.invariants = invariants.items;
 
@@ -660,6 +875,51 @@ pub fn read(a: Allocator, tree: *const Ast, path: []const u8, diag: *Diagnostic)
     return m;
 }
 
+pub fn isRule(f: Function) bool {
+    return f.params.len == 0 and f.ret == .bool and !f.ret_error;
+}
+
+/// A function that returns a value is called only if it has at most this
+/// many lists of arguments; the same number as in the native engine.
+pub const max_value_combos = 1_000_000;
+
+/// How many values tla-zig tries for `t`, up to just past
+/// `max_value_combos`. 0 for a type only the native engine knows.
+pub fn domainSize(m: *const Model, t: Type) usize {
+    const cap = max_value_combos + 1;
+    return @min(cap, switch (t) {
+        .bool => 2,
+        .int => |i| @as(usize, @intCast(intRange(i).hi - intRange(i).lo + 1)),
+        .enum_type => |e| m.enums[e].fields.len,
+        .optional => |o| if (domainSize(m, o.*) == 0) 0 else domainSize(m, o.*) + 1,
+        .array => |arr| blk: {
+            const child = domainSize(m, arr.child.*);
+            if (child < 2) break :blk if (arr.len == 0) 1 else child;
+            var n: usize = 1;
+            for (0..arr.len) |_| {
+                n *= child;
+                if (n >= cap) break;
+            }
+            break :blk n;
+        },
+        .struct_type => |x| blk: {
+            if (m.structs[x].tag != null) {
+                var n: usize = 0;
+                for (m.structs[x].fields) |f| {
+                    const k = if (f.ty == .void) 1 else domainSize(m, f.ty);
+                    if (k == 0) break :blk 0;
+                    n = @min(cap, n + k);
+                }
+                break :blk n;
+            }
+            var n: usize = 1;
+            for (m.structs[x].fields) |f| n = @min(cap, n * domainSize(m, f.ty));
+            break :blk n;
+        },
+        else => 0,
+    });
+}
+
 fn usedByConfig(c: Config, name: []const u8) bool {
     if (contains(c.constraints, name) or contains(c.ignore, name)) return true;
     for (c.properties) |p| if (std.mem.eql(u8, p.p, name) or std.mem.eql(u8, p.q, name)) return true;
@@ -672,14 +932,14 @@ fn checkRuleImpl(r: *Reader, m: *const Model, name: []const u8, what: []const u8
         return error.ModelError;
     };
     const f = m.fns[i];
-    if (!f.is_pub or f.params.len != 0 or f.ret != .bool) {
+    if (!f.is_pub or !isRule(f)) {
         return r.fail(f.node, "{s} `{s}` must be `pub fn {s}() bool`", .{ what, name, name });
     }
 }
 
 fn checkActionImpl(r: *Reader, m: *const Model, name: []const u8) Error!void {
     for (m.actions) |i| if (std.mem.eql(u8, m.fns[i].name, name)) return;
-    r.diag.message = try std.fmt.allocPrint(r.a, "tla_config marks `{s}` fair, but it is not an action (a `pub fn` returning `void` or `!void`)", .{name});
+    r.diag.message = try std.fmt.allocPrint(r.a, "tla_config marks `{s}` fair, but it is not an action (a `pub fn` that tla-zig calls)", .{name});
     return error.ModelError;
 }
 

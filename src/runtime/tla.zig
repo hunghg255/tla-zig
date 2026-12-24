@@ -39,9 +39,13 @@ pub const Options = struct {
     stats: bool = true,
     /// Print one machine-readable line at the end, for the CLI.
     machine: bool = false,
+    /// Report a state from which no call changes anything.
+    deadlock: bool = false,
 };
 
-pub const Verdict = enum { pass, invariant, panic, property, incomplete };
+/// `invalid`: the model can't be checked as written (a rule changes the
+/// state), so there is no answer.
+pub const Verdict = enum { pass, invariant, panic, property, deadlock, incomplete, invalid };
 
 pub const Outcome = struct {
     verdict: Verdict,
@@ -112,14 +116,14 @@ fn domainOf(comptime T: type) []const T {
                 const final = arr;
                 return &final;
             },
-            .@"struct" => {
+            .@"struct", .@"union" => {
                 var arr: [domainLen(T)]T = undefined;
                 for (&arr, 0..) |*v, i| v.* = valueAt(T, i);
                 const final = arr;
                 return &final;
             },
             else => @compileError("tla-zig: no finite set of values for type " ++ @typeName(T) ++
-                "; use bool, an integer type, an enum, an optional, an array or a struct of these"),
+                "; use bool, an integer type, an enum, an optional, an array, a struct or a tagged union of these"),
         }
     }
 }
@@ -156,9 +160,61 @@ pub fn domainLen(comptime T: type) usize {
             inline for (comptime stateFields(T)) |f| n *= domainLen(s.field_types[f]);
             break :blk n;
         },
+        // No payload: `idle` in `union(enum) { idle, active: u2 }`.
+        .void => 1,
+        .@"union" => |u| blk: {
+            requireTag(T);
+            var n: usize = 0;
+            inline for (u.field_types) |F| n += domainLen(F);
+            break :blk n;
+        },
         else => @compileError("tla-zig: no finite set of values for type " ++ @typeName(T) ++
-            "; use bool, an integer type, an enum, an optional, an array or a struct of these"),
+            "; use bool, an integer type, an enum, an optional, an array, a struct or a tagged union of these"),
     };
+}
+
+fn requireTag(comptime T: type) void {
+    if (@typeInfo(T).@"union".tag_type == null) @compileError("tla-zig: " ++ @typeName(T) ++
+        " has no tag, so its active field is unknown; write `union(enum)`");
+}
+
+/// A function that returns a value is called only if it has at most this
+/// many lists of arguments: it may be a helper that happens to be `pub`.
+pub const max_value_combos = 1_000_000;
+
+/// How many values `T` has, without a compile error for a type that has no
+/// finite list (null). Stops counting past `max_value_combos`.
+fn domainSize(comptime T: type) ?usize {
+    comptime {
+        const n: usize = switch (@typeInfo(T)) {
+            .bool, .int, .@"enum" => domainLen(T),
+            .optional => |o| (domainSize(o.child) orelse return null) + 1,
+            .array => |a| blk: {
+                const child = domainSize(a.child) orelse return null;
+                if (child < 2) break :blk if (a.len == 0) 1 else child;
+                var n: usize = 1;
+                for (0..a.len) |_| {
+                    n *= child;
+                    if (n > max_value_combos) break;
+                }
+                break :blk n;
+            },
+            .@"struct" => |s| blk: {
+                var n: usize = 1;
+                for (stateFields(T)) |f| n = @min(n * (domainSize(s.field_types[f]) orelse return null), max_value_combos + 1);
+                break :blk n;
+            },
+            .void => 1,
+            .@"union" => |u| blk: {
+                if (u.tag_type == null) return null;
+                var n: usize = 0;
+                for (u.field_types) |F| n = @min(n + (domainSize(F) orelse return null), max_value_combos + 1);
+                break :blk n;
+            },
+            else => return null,
+        };
+        return @min(n, max_value_combos + 1);
+    }
 }
 
 /// The `i`th value tla-zig tries for `T`, in the order of `domain(T)`.
@@ -194,6 +250,16 @@ pub fn valueAt(comptime T: type, i: usize) T {
             }
             return r;
         },
+        .void => return {},
+        .@"union" => |u| {
+            var rest = i;
+            inline for (u.field_names, u.field_types) |n, F| {
+                const d = domainLen(F);
+                if (rest < d) return @unionInit(T, n, valueAt(F, rest));
+                rest -= d;
+            }
+            unreachable;
+        },
         else => comptime unreachable,
     }
 }
@@ -204,21 +270,35 @@ pub fn valueAt(comptime T: type, i: usize) T {
 
 const null_slot: i64 = std.math.minInt(i64);
 
+fn isScalar(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .bool, .int, .@"enum" => true,
+        else => false,
+    };
+}
+
 fn slotCount(comptime T: type) usize {
     return switch (@typeInfo(T)) {
         .bool, .int, .@"enum" => 1,
-        .optional => |o| switch (@typeInfo(o.child)) {
-            .bool, .int, .@"enum" => 1,
-            else => @compileError("tla-zig: optionals of " ++ @typeName(o.child) ++ " are not supported in state"),
-        },
+        // Null is a value of its own in a scalar's slot. Anything larger gets
+        // a slot that says whether it is there.
+        .optional => |o| if (isScalar(o.child)) 1 else 1 + slotCount(o.child),
         .array => |a| a.len * slotCount(a.child),
         .@"struct" => |s| blk: {
             var n: usize = 0;
             inline for (comptime stateFields(T)) |f| n += slotCount(s.field_types[f]);
             break :blk n;
         },
+        .void => 0,
+        // The active field's index, then room for the largest payload.
+        .@"union" => |u| blk: {
+            requireTag(T);
+            var n: usize = 0;
+            inline for (u.field_types) |F| n = @max(n, slotCount(F));
+            break :blk 1 + n;
+        },
         else => @compileError("tla-zig: state of type " ++ @typeName(T) ++
-            " is not supported; use bool, an integer type, an enum, an optional, an array or a struct of these"),
+            " is not supported; use bool, an integer type, an enum, an optional, an array, a struct or a tagged union of these"),
     };
 }
 
@@ -259,9 +339,42 @@ fn decodeScalar(comptime T: type, s: i64) T {
     };
 }
 
+/// The slots of one fixed value of `T`.
+fn encodeBlank(comptime T: type, out: []i64) void {
+    switch (@typeInfo(T)) {
+        .@"enum" => |e| out[0] = encodeScalar(T, @field(T, e.field_names[0])),
+        .optional => |o| if (comptime isScalar(o.child)) {
+            out[0] = null_slot;
+        } else @memset(out, 0),
+        .array => |a| {
+            const k = comptime slotCount(a.child);
+            for (0..a.len) |i| encodeBlank(a.child, out[i * k ..][0..k]);
+        },
+        .@"struct" => |s| {
+            comptime var at: usize = 0;
+            inline for (comptime stateFields(T)) |f| {
+                const k = comptime slotCount(s.field_types[f]);
+                encodeBlank(s.field_types[f], out[at .. at + k]);
+                at += k;
+            }
+        },
+        .@"union" => |u| {
+            @memset(out, 0);
+            encodeBlank(u.field_types[0], out[1 .. 1 + comptime slotCount(u.field_types[0])]);
+        },
+        .void => {},
+        else => out[0] = 0,
+    }
+}
+
 fn encode(comptime T: type, v: *const T, out: []i64) void {
     switch (@typeInfo(T)) {
-        .optional => |o| out[0] = if (v.*) |x| encodeScalar(o.child, x) else null_slot,
+        .optional => |o| if (comptime isScalar(o.child)) {
+            out[0] = if (v.*) |x| encodeScalar(o.child, x) else null_slot;
+        } else if (v.*) |*x| {
+            out[0] = 1;
+            encode(o.child, x, out[1..]);
+        } else @memset(out, 0),
         .array => |a| {
             // A runtime loop: an array can hold thousands of elements.
             const k = comptime slotCount(a.child);
@@ -280,6 +393,20 @@ fn encode(comptime T: type, v: *const T, out: []i64) void {
                 at += k;
             }
         },
+        .void => {},
+        .@"union" => |u| {
+            const raw = @backingInt(@as(u.tag_type.?, v.*));
+            // The rest stays 0, so equal values have equal slots.
+            @memset(out, 0);
+            inline for (u.field_names, u.field_types, 0..) |n, F, i| {
+                if (raw == @backingInt(@field(u.tag_type.?, n))) {
+                    out[0] = i;
+                    encode(F, &@field(v, n), out[1 .. 1 + comptime slotCount(F)]);
+                    return;
+                }
+            }
+            encodeBlank(T, out); // left `undefined`
+        },
         else => out[0] = encodeScalar(T, v.*),
     }
 }
@@ -287,7 +414,18 @@ fn encode(comptime T: type, v: *const T, out: []i64) void {
 /// Decodes into `r` in place, so a large value never sits on the stack.
 fn decode(comptime T: type, r: *T, in: []const i64) void {
     switch (@typeInfo(T)) {
-        .optional => |o| r.* = if (in[0] == null_slot) null else decodeScalar(o.child, in[0]),
+        .optional => |o| if (comptime isScalar(o.child)) {
+            r.* = if (in[0] == null_slot) null else decodeScalar(o.child, in[0]);
+        } else if (in[0] == 0) {
+            r.* = null;
+        } else {
+            // Built elsewhere than on the stack, as it can be large.
+            const payload = struct {
+                var value: o.child = undefined;
+            };
+            decode(o.child, &payload.value, in[1..]);
+            r.* = payload.value;
+        },
         .array => |a| {
             const k = comptime slotCount(a.child);
             for (r, 0..) |*e, i| decode(a.child, e, in[i * k ..][0..k]);
@@ -303,6 +441,14 @@ fn decode(comptime T: type, r: *T, in: []const i64) void {
                     @field(r, s.field_names[f]) = x;
                 } else decode(F, &@field(r, s.field_names[f]), in[at .. at + k]);
                 at += k;
+            }
+        },
+        .void => {},
+        .@"union" => |u| inline for (u.field_names, u.field_types, 0..) |n, F, i| {
+            if (in[0] == i) {
+                r.* = @unionInit(T, n, undefined);
+                decode(F, &@field(r, n), in[1 .. 1 + comptime slotCount(F)]);
+                return;
             }
         },
         else => r.* = decodeScalar(T, in[0]),
@@ -341,6 +487,15 @@ pub fn formatValue(comptime T: type, v: T, w: *Writer) Writer.Error!void {
                 try formatValue(s.field_types[f], @field(v, s.field_names[f]), w);
             }
             try w.writeAll(" }");
+        },
+        .@"union" => switch (v) {
+            inline else => |x, tag| if (@TypeOf(x) == void)
+                try w.print(".{s}", .{@tagName(tag)})
+            else {
+                try w.print(".{{ .{s} = ", .{@tagName(tag)});
+                try formatValue(@TypeOf(x), x, w);
+                try w.writeAll(" }");
+            },
         },
         else => try w.writeAll("?"),
     }
@@ -425,41 +580,59 @@ pub fn Reflect(comptime M: type) type {
             return @typeInfo(@TypeOf(@field(M, d))) == .@"fn";
         }
 
-        fn returnsVoid(comptime F: type) bool {
-            const R = @typeInfo(F).@"fn".return_type orelse return false;
-            if (R == void) return true;
-            return switch (@typeInfo(R)) {
-                .error_union => |e| e.payload == void,
-                else => false,
+        /// What a function returns when it returns no error.
+        fn Payload(comptime F: type) type {
+            const Ret = @typeInfo(F).@"fn".return_type.?;
+            return switch (@typeInfo(Ret)) {
+                .error_union => |e| e.payload,
+                else => Ret,
             };
         }
 
-        pub const actions: []const [:0]const u8 = blk: {
-            var out: []const [:0]const u8 = &.{};
-            for (@typeInfo(M).@"struct".decl_names) |d| {
-                if (!isFn(d)) continue;
-                if (std.mem.eql(u8, d, "init") or std.mem.eql(u8, d, "main")) continue;
-                if (contains(ignored, d)) continue;
-                const F = @TypeOf(@field(M, d));
-                if (@typeInfo(F).@"fn".is_generic) continue;
-                if (!returnsVoid(F)) continue;
-                for (@typeInfo(F).@"fn".param_types) |P| _ = domainLen(P.?);
-                out = out ++ .{d};
-            }
-            break :blk out;
-        };
+        const Kind = enum { action, rule, other, no_values, too_many };
 
-        pub const invariants: []const [:0]const u8 = blk: {
-            var out: []const [:0]const u8 = &.{};
-            for (@typeInfo(M).@"struct".decl_names) |d| {
-                if (!isFn(d) or usedByConfig(d)) continue;
-                const info = @typeInfo(@TypeOf(@field(M, d))).@"fn";
-                if (info.is_generic or info.param_types.len != 0) continue;
-                if (info.return_type != bool) continue;
-                out = out ++ .{d};
+        /// What the public function `d` is to the checker.
+        fn kindOf(comptime d: []const u8) Kind {
+            comptime {
+                @setEvalBranchQuota(1_000_000);
+                if (std.mem.eql(u8, d, "init") or std.mem.eql(u8, d, "main") or contains(ignored, d)) return .other;
+                const F = @TypeOf(@field(M, d));
+                const info = @typeInfo(F).@"fn";
+                if (info.is_generic) return .other;
+                if (info.param_types.len == 0 and info.return_type == bool) return if (usedByConfig(d)) .other else .rule;
+                switch (@typeInfo(Payload(F))) {
+                    // An action must take values tla-zig can list: say so
+                    // with a compile error.
+                    .void => {
+                        for (info.param_types) |P| _ = domainLen(P.?);
+                        return .action;
+                    },
+                    .noreturn, .type, .comptime_int, .comptime_float => return .other,
+                    else => {},
+                }
+                var n: usize = 1;
+                for (info.param_types) |P| n = @min(n * (domainSize(P.?) orelse return .no_values), max_value_combos + 1);
+                return if (n > max_value_combos) .too_many else .action;
             }
-            break :blk out;
-        };
+        }
+
+        fn ofKind(comptime kind: Kind) []const [:0]const u8 {
+            comptime {
+                var out: []const [:0]const u8 = &.{};
+                for (@typeInfo(M).@"struct".decl_names) |d| {
+                    if (isFn(d) and kindOf(d) == kind) out = out ++ .{d};
+                }
+                return out;
+            }
+        }
+
+        /// Every public function that isn't a rule, whatever it returns.
+        pub const actions = ofKind(.action);
+        pub const invariants = ofKind(.rule);
+        /// Functions that return a value and can't be called: a parameter
+        /// has no finite list of values, or there are too many.
+        const no_values = ofKind(.no_values);
+        const too_many = ofKind(.too_many);
 
         pub const slots: usize = blk: {
             var n: usize = 0;
@@ -537,6 +710,76 @@ pub fn onPanic(msg: []const u8, first_trace_addr: ?usize) noreturn {
     std.debug.defaultPanic(msg, first_trace_addr);
 }
 
+/// Install in the root file, next to `panic`, as
+///
+///     pub const debug = struct {
+///         pub const handleSegfault = tla.handleSegfault;
+///     };
+///
+/// A segmentation fault in your code, such as recursion that never ends, is
+/// then reported with the steps that lead to it.
+pub fn handleSegfault(addr: ?usize, name: []const u8, ctx: ?std.debug.CpuContextPtr) noreturn {
+    if (!in_panic) {
+        in_panic = true;
+        if (panic_report) |report| {
+            report("segmentation fault (a bad pointer, or recursion that never ends)");
+            std.debug.print("\nZig stack trace of the panic:\n", .{});
+            // Endless recursion repeats one frame: a few are enough.
+            var addrs: [8]usize = undefined;
+            const trace = std.debug.captureCurrentStackTrace(.{ .context = ctx, .allow_unsafe_unwind = true }, &addrs);
+            std.debug.dumpStackTrace(&trace);
+            std.process.exit(1);
+        }
+    }
+    std.debug.defaultHandleSegfault(addr, name, ctx);
+}
+
+/// Watches for a call into the model that never returns. Only the CLI's
+/// driver starts it: it ends the process.
+const Watchdog = struct {
+    /// Odd while a call into the model is running.
+    var tick: std.atomic.Value(u64) = .init(0);
+    var expired: std.atomic.Value(bool) = .init(false);
+    var on = false;
+
+    fn enter() void {
+        if (on) tick.store(tick.raw + 1, .seq_cst);
+    }
+
+    fn leave() void {
+        if (!on) return;
+        tick.store(tick.raw + 1, .seq_cst);
+        // The watchdog is reading the checker's state: stay out of its way.
+        while (expired.load(.seq_cst)) std.atomic.spinLoopHint();
+    }
+
+    fn watch(io: std.Io, seconds: u32) void {
+        const polls = @as(u64, seconds) * 5;
+        var last: u64 = 0;
+        var same: u64 = 0;
+        while (true) {
+            io.sleep(.fromMilliseconds(200), .awake) catch return;
+            const now = tick.load(.seq_cst);
+            if (now != last or now % 2 == 0) {
+                last = now;
+                same = 0;
+                continue;
+            }
+            same += 1;
+            if (same < polls) continue;
+            expired.store(true, .seq_cst);
+            if (tick.load(.seq_cst) != now) {
+                expired.store(false, .seq_cst);
+                continue;
+            }
+            if (hang_report) |report| report(seconds);
+            std.process.exit(1);
+        }
+    }
+};
+
+var hang_report: ?*const fn (u32) void = null;
+
 fn plural(w: *Writer, n: usize, noun: []const u8) Writer.Error!void {
     if (n == 1) return w.print("1 {s}", .{noun});
     if (std.mem.endsWith(u8, noun, "y")) return w.print("{d} {s}ies", .{ n, noun[0 .. noun.len - 1] });
@@ -582,8 +825,10 @@ pub fn Checker(comptime M: type) type {
         via: std.ArrayList(u32) = .empty,
         depth: std.ArrayList(u32) = .empty,
         cut: std.ArrayList(bool) = .empty,
-        /// The error the action that made each state returned, if any.
-        errs: std.ArrayList(?[]const u8) = .empty,
+        /// What the action that made each state returned: an error, or a
+        /// value worth showing. Each text is stored once, in `texts`.
+        results: std.ArrayList(?[]const u8) = .empty,
+        texts: std.StringHashMapUnmanaged(void) = .empty,
         seen: std.HashMapUnmanaged(u32, void, IdCtx, std.hash_map.default_max_load_percentage) = .empty,
         edges: std.ArrayList(Edge) = .empty,
         generated: usize = 0,
@@ -595,6 +840,10 @@ pub fn Checker(comptime M: type) type {
         cur_inst: u32 = no_parent,
         cur_phase: enum { initial, action, rule } = .initial,
         cur_rule: []const u8 = "",
+        /// A rule that changed the state, if one did.
+        bad_rule: ?[]const u8 = null,
+        /// Which actions changed the state at least once.
+        fired: [R.actions.len]bool = @splat(false),
         const Edge = struct { from: u32, to: u32, inst: u32 };
 
         var active: ?*Self = null;
@@ -617,7 +866,10 @@ pub fn Checker(comptime M: type) type {
             self.via.deinit(self.gpa);
             self.depth.deinit(self.gpa);
             self.cut.deinit(self.gpa);
-            self.errs.deinit(self.gpa);
+            self.results.deinit(self.gpa);
+            var it = self.texts.keyIterator();
+            while (it.next()) |k| self.gpa.free(k.*);
+            self.texts.deinit(self.gpa);
             self.seen.deinit(self.gpa);
             self.edges.deinit(self.gpa);
         }
@@ -758,6 +1010,8 @@ pub fn Checker(comptime M: type) type {
         /// Runs one action instance on the loaded state. Returns the error
         /// it returned, if any.
         fn callInstance(inst: u32) ?anyerror {
+            Watchdog.enter();
+            defer Watchdog.leave();
             const a = actionOf(inst);
             inline for (R.actions, 0..) |name, ai| {
                 if (ai == a) {
@@ -765,15 +1019,55 @@ pub fn Checker(comptime M: type) type {
                     const F = @TypeOf(f);
                     const args = R.argsFor(F, inst - R.instance_starts[ai]);
                     const Ret = @typeInfo(F).@"fn".return_type.?;
-                    if (@typeInfo(Ret) == .error_union) {
-                        @call(.auto, f, args) catch |err| return err;
-                    } else {
+                    const v = if (@typeInfo(Ret) == .error_union)
+                        @call(.auto, f, args) catch |err| return err
+                    else
                         @call(.auto, f, args);
-                    }
+                    if (comptime shown(@TypeOf(v))) Returned(ai).value = v;
                     return null;
                 }
             }
             unreachable;
+        }
+
+        /// The value action `ai` returned last.
+        fn Returned(comptime ai: usize) type {
+            return struct {
+                var value: R.Payload(@TypeOf(@field(M, R.actions[ai]))) = undefined;
+            };
+        }
+
+        /// Whether a trace shows a returned value of type `T`: only small
+        /// ones, which can't hold pointers or undefined fields.
+        fn shown(comptime T: type) bool {
+            return switch (@typeInfo(T)) {
+                .bool, .int => true,
+                .@"enum" => |e| e.mode == .exhaustive,
+                .optional => |o| @typeInfo(o.child) != .optional and shown(o.child),
+                else => false,
+            };
+        }
+
+        /// What the last call, of instance `inst`, returned, for the trace.
+        fn resultText(self: *Self, inst: u32, err: ?anyerror) !?[]const u8 {
+            var b: [256]u8 = undefined;
+            var w: Writer = .fixed(&b);
+            const a = actionOf(inst);
+            if (err) |e| {
+                w.print("error.{s}", .{@errorName(e)}) catch return null;
+            } else inline for (R.actions, 0..) |name, ai| if (ai == a) {
+                const T = R.Payload(@TypeOf(@field(M, name)));
+                if (comptime !shown(T)) return null;
+                formatValue(T, Returned(ai).value, &w) catch return null;
+            };
+            const gop = try self.texts.getOrPut(self.gpa, w.buffered());
+            if (!gop.found_existing) {
+                gop.key_ptr.* = self.gpa.dupe(u8, w.buffered()) catch |e| {
+                    self.texts.removeByPtr(gop.key_ptr);
+                    return e;
+                };
+            }
+            return gop.key_ptr.*;
         }
 
         fn writeLabel(w: *Writer, inst: u32) Writer.Error!void {
@@ -813,6 +1107,8 @@ pub fn Checker(comptime M: type) type {
         fn brokenInvariant(self: *Self) ?[]const u8 {
             self.cur_phase = .rule;
             defer self.cur_phase = .action;
+            Watchdog.enter();
+            defer Watchdog.leave();
             inline for (R.invariants) |name| {
                 self.cur_rule = name;
                 if (!callRule(name)) return name;
@@ -823,11 +1119,40 @@ pub fn Checker(comptime M: type) type {
         fn inModel(self: *Self) bool {
             self.cur_phase = .rule;
             defer self.cur_phase = .action;
+            Watchdog.enter();
+            defer Watchdog.leave();
             inline for (R.constraints) |name| {
                 self.cur_rule = name;
                 if (!ruleByName(name)) return false;
             }
             return true;
+        }
+
+        /// A rule must only read: a change it makes would be lost, and the
+        /// function was likely meant as an action. Finds the rule that
+        /// changed the state since `rawSave(before)`.
+        fn findBadRule(self: *Self, before: []const u8) void {
+            self.cur_phase = .rule;
+            defer self.cur_phase = .action;
+            inline for (.{ R.invariants, R.constraints }) |list| inline for (list) |name| {
+                rawLoad(before);
+                self.cur_rule = name;
+                _ = ruleByName(name);
+                if (!rawSame(before)) {
+                    self.bad_rule = name;
+                    return;
+                }
+            };
+        }
+
+        fn badRule(self: *Self, name: []const u8) !Outcome {
+            try self.out.print(
+                \\Error: Rule {s} changes the state.
+                \\A `pub fn` with no parameters that returns `bool` is a rule, and a rule only reads.
+                \\If {s} is an action, call it from one: `pub fn do() void {{ _ = {s}(); }}`, and remove its `pub`.
+                \\
+            , .{ name, name, name });
+            return self.finish(.{ .verdict = .invalid, .name = name });
         }
 
         // -- reporting ---------------------------------------------------------
@@ -862,7 +1187,7 @@ pub fn Checker(comptime M: type) type {
             } else {
                 try w.print("State {d}: <", .{number});
                 try writeLabel(w, self.via.items[id]);
-                if (self.errs.items[id]) |e| try w.print(" returned error.{s}", .{e});
+                if (self.results.items[id]) |r| try w.print(" returned {s}", .{r});
                 try w.writeAll(">\n");
             }
             try self.writeState(self.stateAt(id, self.buf(.view)));
@@ -902,30 +1227,41 @@ pub fn Checker(comptime M: type) type {
             load(self.buf(.snapshot));
             active = null;
             panic_report = null;
+            hang_report = null;
             return o;
         }
 
         fn reportPanic(msg: []const u8) void {
+            reportStop("panicked: ", "panics: ", msg);
+        }
+
+        fn reportHang(seconds: u32) void {
+            var b: [64]u8 = undefined;
+            const msg = std.fmt.bufPrint(&b, "after {d} s (an endless loop?)", .{seconds}) catch unreachable;
+            reportStop("did not return ", "does not return ", msg);
+        }
+
+        fn reportStop(did: []const u8, does: []const u8, msg: []const u8) void {
             const self = active.?;
             const w = self.out;
             var trace: usize = 0;
             w.writeAll("\n") catch {};
             switch (self.cur_phase) {
                 .initial => {
-                    w.print("Error: computing the initial states panicked: {s}\n", .{msg}) catch {};
+                    w.print("Error: computing the initial states {s}{s}\n", .{ did, msg }) catch {};
                 },
                 .rule => {
-                    w.print("Error: {s}() panicked: {s}\n", .{ self.cur_rule, msg }) catch {};
+                    w.print("Error: {s}() {s}{s}\n", .{ self.cur_rule, did, msg }) catch {};
                     if (self.cur_state != no_parent) trace = self.writeTrace(self.cur_state) catch 0;
                 },
                 .action => {
                     w.print("Error: ", .{}) catch {};
                     writeLabel(w, self.cur_inst) catch {};
-                    w.print(" panicked: {s}\n", .{msg}) catch {};
+                    w.print(" {s}{s}\n", .{ did, msg }) catch {};
                     trace = self.writeTrace(self.cur_state) catch 0;
                     w.print("State {d}: <", .{trace + 1}) catch {};
                     writeLabel(w, self.cur_inst) catch {};
-                    w.print("> panics: {s}\n", .{msg}) catch {};
+                    w.print("> {s}{s}\n", .{ does, msg }) catch {};
                 },
             }
             const left = if (self.cur_phase == .action and self.cur_state != no_parent) self.count - self.cur_state - 1 else 0;
@@ -954,7 +1290,7 @@ pub fn Checker(comptime M: type) type {
             const d: u32 = if (parent_id == no_parent) 0 else self.depth.items[parent_id] + 1;
             try self.depth.append(self.gpa, d);
             try self.cut.append(self.gpa, false);
-            try self.errs.append(self.gpa, null);
+            try self.results.append(self.gpa, null);
             if (d > self.max_depth) self.max_depth = d;
             return .{ .id = id, .is_new = true };
         }
@@ -963,8 +1299,13 @@ pub fn Checker(comptime M: type) type {
         /// Returns the broken invariant, if any.
         fn checkNew(self: *Self, id: u32) ?[]const u8 {
             self.cur_state = id;
-            if (self.brokenInvariant()) |name| return name;
-            if (!self.inModel()) {
+            const before = self.raw[raw_size..];
+            rawSave(before);
+            const broken = self.brokenInvariant();
+            const in_model = broken != null or self.inModel();
+            if (!rawSame(before)) self.findBadRule(before);
+            if (broken) |name| return name;
+            if (!in_model) {
                 self.cut.items[id] = true;
                 self.cut_count += 1;
             }
@@ -986,6 +1327,8 @@ pub fn Checker(comptime M: type) type {
             try w.writeAll(", ");
             try plural(w, initial, "initial state");
             try w.writeAll(".\n");
+            for (R.no_values) |name| try w.print("Note: tla-zig never calls {s}: a parameter has no finite list of values.\n", .{name});
+            for (R.too_many) |name| try w.print("Note: tla-zig never calls {s}: it has more than {d} lists of arguments.\n", .{ name, max_value_combos });
         }
 
         fn isAny(self: *Self, comptime name: []const u8) bool {
@@ -1026,6 +1369,8 @@ pub fn Checker(comptime M: type) type {
                     const F = @TypeOf(M.init);
                     const start = self.buf(.start);
                     save(start);
+                    Watchdog.enter();
+                    defer Watchdog.leave();
                     for (0..R.comboCount(F)) |c| {
                         load(start);
                         const args = R.argsFor(F, c);
@@ -1053,8 +1398,9 @@ pub fn Checker(comptime M: type) type {
         pub fn run(self: *Self) !Outcome {
             active = self;
             panic_report = reportPanic;
+            hang_report = reportHang;
             self.bufs = try self.gpa.alloc(i64, N * @typeInfo(Buf).@"enum".field_names.len);
-            self.raw = try self.gpa.alloc(u8, raw_size);
+            self.raw = try self.gpa.alloc(u8, raw_size * 2);
             self.setAny(0);
             save(self.buf(.snapshot));
 
@@ -1066,7 +1412,9 @@ pub fn Checker(comptime M: type) type {
             for (0..initial) |i| {
                 const id: u32 = @intCast(i);
                 load(self.stateAt(id, self.buf(.view)));
-                if (self.checkNew(id)) |name| {
+                const broken = self.checkNew(id);
+                if (self.bad_rule) |name| return self.badRule(name);
+                if (broken) |name| {
                     try self.out.print("Error: Invariant {s} is violated by the initial state:\n", .{name});
                     const n = try self.writeTrace(id);
                     try self.writeStats(0);
@@ -1093,21 +1441,27 @@ pub fn Checker(comptime M: type) type {
                 // back. An action that wrote nothing leaves the bytes as they
                 // were, which is cheap to see even for a large state.
                 load(cur);
-                rawSave(self.raw);
+                const raw = self.raw[0..raw_size];
+                rawSave(raw);
+                var moved = false;
                 for (0..R.instance_count) |i| {
                     const inst: u32 = @intCast(i);
-                    if (i > 0) rawLoad(self.raw);
+                    if (i > 0) rawLoad(raw);
                     self.cur_state = sid;
                     self.cur_inst = inst;
                     const err = callInstance(inst);
-                    if (rawSame(self.raw)) continue;
+                    if (rawSame(raw)) continue;
                     save(next);
                     if (std.mem.eql(i64, next, cur)) continue;
+                    moved = true;
+                    self.fired[actionOf(inst)] = true;
                     self.generated += 1;
                     const added = try self.add(next, cur, sid, inst);
                     if (added.is_new) {
-                        if (err) |e| self.errs.items[added.id] = @errorName(e);
-                        if (self.checkNew(added.id)) |name| {
+                        self.results.items[added.id] = try self.resultText(inst, err);
+                        const broken = self.checkNew(added.id);
+                        if (self.bad_rule) |name| return self.badRule(name);
+                        if (broken) |name| {
                             try self.out.print("Error: Invariant {s} is violated.\n", .{name});
                             const n = try self.writeTrace(added.id);
                             try self.writeStats(self.count - head - 2);
@@ -1118,14 +1472,32 @@ pub fn Checker(comptime M: type) type {
                         try self.edges.append(self.gpa, .{ .from = sid, .to = added.id, .inst = inst });
                     }
                 }
+                if (self.opts.deadlock and !moved) {
+                    try self.out.writeAll("Error: Deadlock reached: no call changes this state.\n");
+                    const n = try self.writeTrace(sid);
+                    try self.writeStats(self.count - head - 1);
+                    return self.finish(.{ .verdict = .deadlock, .trace_len = n });
+                }
             }
 
             if (want_graph) {
+                for (R.properties) |p| for ([_][]const u8{ p.p, p.q }) |name| {
+                    if (name.len == 0) continue;
+                    self.gpa.free(try self.evalAll(name));
+                    if (self.bad_rule) |bad| return self.badRule(bad);
+                };
                 if (try self.checkProperties()) |o| return o;
             }
 
             try self.out.writeAll("Model checking completed. No error has been found.\n");
             try self.writeStats(0);
+            if (self.opts.stats) inline for (R.actions, 0..) |name, i| if (!self.fired[i]) {
+                switch (R.Payload(@TypeOf(@field(M, name)))) {
+                    void => try self.out.print("Note: {s} never changed the state in this search. If it should, check its guard.\n", .{name}),
+                    bool => try self.out.print("Note: {s} only reads, and a `false` from it is not reported. If it is a rule, write it without parameters, returning `bool`.\n", .{name}),
+                    else => {},
+                }
+            };
             return self.finish(.{ .verdict = .pass });
         }
 
@@ -1169,7 +1541,12 @@ pub fn Checker(comptime M: type) type {
             for (0..self.count) |i| {
                 self.cur_state = @intCast(i);
                 load(self.stateAt(@intCast(i), self.buf(.view)));
+                const before = self.raw[raw_size..];
+                rawSave(before);
+                Watchdog.enter();
                 vals[i] = ruleByName(name);
+                Watchdog.leave();
+                if (!rawSame(before)) self.bad_rule = name;
             }
             self.cur_phase = .action;
             return vals;
@@ -1595,6 +1972,15 @@ pub fn main(comptime M: type, init: std.process.Init, any_vars: []const []const 
         } else if (std.mem.eql(u8, a, "--name") and i + 1 < args.len) {
             i += 1;
             opts.model_name = args[i];
+        } else if (std.mem.eql(u8, a, "--call-timeout") and i + 1 < args.len) {
+            i += 1;
+            const seconds = try std.fmt.parseInt(u32, args[i], 10);
+            if (seconds > 0 and !@import("builtin").single_threaded) {
+                Watchdog.on = true;
+                (try std.Thread.spawn(.{}, Watchdog.watch, .{ init.io, seconds })).detach();
+            }
+        } else if (std.mem.eql(u8, a, "--deadlock")) {
+            opts.deadlock = true;
         } else if (std.mem.eql(u8, a, "--machine")) {
             opts.machine = true;
         }
@@ -1605,6 +1991,7 @@ pub fn main(comptime M: type, init: std.process.Init, any_vars: []const []const 
     return switch (o.verdict) {
         .pass => 0,
         .incomplete => 2,
+        .invalid => 3,
         else => 1,
     };
 }
