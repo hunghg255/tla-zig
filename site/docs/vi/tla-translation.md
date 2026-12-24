@@ -21,10 +21,14 @@ Engine native chạy mọi code Zig biên dịch được. Bản dịch, dùng b
 
 - Trên struct và union: `x.method()`, `S.function()`, receiver `self: S`, `*const S` và `*S`, `const Self = @This()`, `self.*`.
 - Hàm khai báo bên trong enum, như `self.state.validate()`.
-- Method nhận `*S` chạy trên một bản sao của receiver, được ghi trở lại khi method trả về, kể cả khi trả về error.
-- Con trỏ cục bộ tới một vị trí: `const node = &nodes[i];`.
 
-Bản dịch từ chối method vừa đọc biến của receiver bằng tên, và method nhận `*S` được gọi sâu trong một biểu thức, ví dụ trong tham số của một lời gọi khác. Hãy gọi nó trong một câu lệnh riêng.
+## Con trỏ và slice
+
+- Tham số kiểu `*T`, `*const T`, `[]T` và `[]const T`: `swap(&xs[i], &xs[j])`, `append(&items, &len, x)`, `sum(xs[0..len])`, `contains(&.{ 1, 2 }, x)`.
+- Con trỏ và slice cục bộ: `const node = &nodes[i];`, `const used = items[0..len];`, rồi `used[i]`, `used.len`, `used[1..]`, `for (used) |*x|`.
+- Chúng trỏ tới chính vị trí đó, như trong Zig: hai con trỏ tới cùng một biến thấy thay đổi của nhau, và code gọi thẳng tên biến cũng vậy.
+
+Bản dịch từ chối hàm ghi qua con trỏ khi nó được gọi sâu trong một biểu thức, ví dụ trong tham số của một lời gọi khác. Hãy gọi nó trong một câu lệnh riêng. Nó cũng từ chối con trỏ và slice được giữ trong state hoặc trong struct, đem so sánh, trả về, hoặc đổi sang trỏ chỗ khác (`s = s[1..];`).
 
 ## Luồng điều khiển
 
@@ -54,7 +58,7 @@ Bản dịch từ chối method vừa đọc biến của receiver bằng tên, 
 
 - kiểu generic, và union không có tag;
 - code ở file khác (dán nó lên trên model để dịch);
-- slice ngoài `for`, tham số con trỏ, và optional của optional;
+- con trỏ và slice trong state, trong struct hoặc làm kết quả trả về, và optional của optional;
 - error union được giữ trong biến (`const r = f();` rồi `r catch ...`), error dùng làm tham số, và `while ... else |err|`;
 - `switch` có nhãn, đệ quy.
 

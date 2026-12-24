@@ -102,7 +102,29 @@ pub const StateVar = struct {
 
 pub const Param = struct {
     name: []const u8,
+    /// For a pointer or slice: the type it points to, or of its elements.
     ty: Type,
+    ptr: Ptr = .none,
+
+    pub const Ptr = enum {
+        none,
+        /// `*const T`, `*T`
+        one_const,
+        one,
+        /// `[]const T`, `[]T`
+        slice_const,
+        slice,
+
+        pub fn text(p: Ptr) []const u8 {
+            return switch (p) {
+                .none => "",
+                .one_const => "*const ",
+                .one => "*",
+                .slice_const => "[]const ",
+                .slice => "[]",
+            };
+        }
+    };
 };
 
 pub const Function = struct {
@@ -118,8 +140,12 @@ pub const Function = struct {
     owner: ?usize = null,
     /// For a function declared inside an enum: that enum.
     enum_owner: ?usize = null,
-    /// A method whose first parameter is `*S`: calls change the receiver.
-    self_ptr: bool = false,
+
+    /// Whether a call may change what its arguments point to.
+    pub fn writesArgs(f: Function) bool {
+        for (f.params) |p| if (p.ptr == .one or p.ptr == .slice) return true;
+        return false;
+    }
 };
 
 pub const PropertyKind = enum { eventually, always_eventually, eventually_always, leads_to };
@@ -286,7 +312,7 @@ const Reader = struct {
     fn unlistable(r: *Reader, m: *const Model, f: Function, proto: Ast.full.FnProto) Error!?Skipped.Why {
         var n: usize = 1;
         for (f.params) |p| {
-            if (p.ty == .native_only) continue;
+            if (p.ty == .native_only or p.ptr != .none) continue;
             n = @min(max_value_combos + 1, n * domainSize(m, p.ty));
         }
         var it = proto.iterate(r.tree);
@@ -451,6 +477,19 @@ const Reader = struct {
         return .{ ty, inferred or full };
     }
 
+    /// The type of a parameter, also `*T`, `*const T`, `[]T` and `[]const T`.
+    fn paramType(r: *Reader, node: Ast.Node.Index) Error!struct { Type, Param.Ptr } {
+        const pt = r.tree.fullPtrType(node) orelse return .{ try r.resolveType(node), .none };
+        if (pt.ast.sentinel != .none) return r.fail(node, "sentinel-terminated pointers are not translated", .{});
+        const is_const = pt.const_token != null;
+        const ptr: Param.Ptr = switch (pt.size) {
+            .one => if (is_const) .one_const else .one,
+            .slice => if (is_const) .slice_const else .slice,
+            else => return r.fail(node, "this kind of pointer is not translated", .{}),
+        };
+        return .{ try r.resolveType(pt.ast.child_type), ptr };
+    }
+
     fn readFn(r: *Reader, decl: Ast.Node.Index, config: Config) Error!?Function {
         const t = r.tree;
         var buf: [1]Ast.Node.Index = undefined;
@@ -463,14 +502,14 @@ const Reader = struct {
         while (it.next()) |p| {
             const ty_node = p.type_expr orelse return null;
             const pname = if (p.name_token) |tok| t.tokenSlice(tok) else "_";
-            const ty = r.resolveType(ty_node) catch |err| switch (err) {
+            const ty, const ptr = r.paramType(ty_node) catch |err| switch (err) {
                 error.ModelError => if (proto.visib_token != null and !contains(config.ignore, name))
-                    Type{ .native_only = r.slice(ty_node) }
+                    .{ Type{ .native_only = r.slice(ty_node) }, .none }
                 else
                     return null,
                 else => return err,
             };
-            try params.append(r.a, .{ .name = pname, .ty = ty });
+            try params.append(r.a, .{ .name = pname, .ty = ty, .ptr = ptr });
         }
         const ret_node = proto.ast.return_type.unwrap() orelse return null;
         const ret, const ret_error = try r.returnType(ret_node);
@@ -485,8 +524,7 @@ const Reader = struct {
         };
     }
 
-    /// A function declared inside struct `owner`. The first parameter may
-    /// be `*S` or `*const S` (or `*Self`). `null` when a type is unknown:
+    /// A function declared inside struct `owner`. `null` when a type is unknown:
     /// calls to it then don't translate.
     fn readMethod(r: *Reader, decl: Ast.Node.Index, owner_ty: Type) Error!?Function {
         const t = r.tree;
@@ -495,25 +533,15 @@ const Reader = struct {
         const proto = t.fullFnProto(&buf, proto_node).?;
         const name_tok = proto.name_token orelse return null;
         var params: std.ArrayList(Param) = .empty;
-        var self_ptr = false;
         var it = proto.iterate(t);
-        var i: usize = 0;
-        while (it.next()) |p| : (i += 1) {
+        while (it.next()) |p| {
             const ty_node = p.type_expr orelse return null;
             const pname = if (p.name_token) |tok| t.tokenSlice(tok) else "_";
-            var tn = ty_node;
-            if (t.fullPtrType(ty_node)) |pt| {
-                if (i != 0) return null;
-                if (pt.size != .one) return null;
-                tn = pt.ast.child_type;
-                self_ptr = pt.const_token == null;
-            }
-            const ty = r.resolveType(tn) catch |err| switch (err) {
+            const ty, const ptr = r.paramType(ty_node) catch |err| switch (err) {
                 error.ModelError => return null,
                 else => return err,
             };
-            if (tn != ty_node and !ty.eql(owner_ty)) return null;
-            try params.append(r.a, .{ .name = pname, .ty = ty });
+            try params.append(r.a, .{ .name = pname, .ty = ty, .ptr = ptr });
         }
         const ret_node = proto.ast.return_type.unwrap() orelse return null;
         const ret, const ret_error = try r.returnType(ret_node);
@@ -527,7 +555,6 @@ const Reader = struct {
             .node = decl,
             .owner = if (owner_ty == .struct_type) owner_ty.struct_type else null,
             .enum_owner = if (owner_ty == .enum_type) owner_ty.enum_type else null,
-            .self_ptr = self_ptr,
         };
     }
 

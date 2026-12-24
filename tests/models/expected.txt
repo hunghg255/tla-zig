@@ -44,3 +44,5 @@ error_unhandled         1
 labeled_blocks          0
 for_slices              0
 for_bounds              1
+pointer_params          0
+pointer_alias           1

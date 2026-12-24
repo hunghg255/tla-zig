@@ -52,12 +52,12 @@ field is a panic), or an optional of one (`?Job`). Structs and unions declared i
 methods (`self: S`, `*const S`, `*S`, `Self = @This()`), work in both
 engines; they become TLA+ records and tuples. Structs from other files or std
 (`std.EnumSet`, `std.bit_set.IntegerBitSet`, a vendored ring buffer) work in
-the native engine: import the real code and call it from actions. Don't let a
-`*S` method read its receiver's state variable by name, and don't
-call one inside another call's arguments, or the translation refuses the
-file; `if (q.pop()) |v|`, `while (q.pop()) |v|` and `if (!q.push(v))` are fine.
+the native engine: import the real code and call it from actions. Don't call a
+function that writes through a pointer inside another call's arguments, or
+the translation refuses the file; `if (q.pop()) |v|`, `while (q.pop()) |v|` and `if (!q.push(v))` are fine.
 The translation also handles `const assert = std.debug.assert;`, type
-aliases, functions inside enums, and local pointers (`const n = &nodes[i];`).
+aliases, functions inside enums, pointer and slice parameters, and
+local ones (`const n = &nodes[i];`), but not pointers kept in state.
 To translate code from another file, paste it above the model.
 
 To check real code, write a harness that imports it and offers each message

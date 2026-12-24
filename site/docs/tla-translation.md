@@ -23,10 +23,14 @@ TLA+ translation: not possible (model.zig:27: tla-zig can't translate `nodes[i +
 
 - On structs and unions: `x.method()`, `S.function()`, `self: S`, `*const S` and `*S` receivers, `const Self = @This()`, `self.*`.
 - Functions declared inside enums, such as `self.state.validate()`.
-- A `*S` method runs on a copy of the receiver that is written back when it returns, also when it returns an error.
-- Local pointers to a place: `const node = &nodes[i];`.
 
-The translation refuses a method that also reads its receiver's variable by name, and a `*S` method called deep inside an expression, such as in the arguments of another call. Call it in its own statement.
+## Pointers and slices
+
+- Parameters of type `*T`, `*const T`, `[]T` and `[]const T`: `swap(&xs[i], &xs[j])`, `append(&items, &len, x)`, `sum(xs[0..len])`, `contains(&.{ 1, 2 }, x)`.
+- Local ones: `const node = &nodes[i];`, `const used = items[0..len];`, then `used[i]`, `used.len`, `used[1..]`, `for (used) |*x|`.
+- They point to the place itself, as in Zig: two pointers to one variable see each other's writes, and so does code that names the variable.
+
+The translation refuses a function that writes through a pointer when it is called deep inside an expression, such as in the arguments of another call. Call it in its own statement. It also refuses pointers and slices kept in state or in a struct, compared, returned, or made to point elsewhere (`s = s[1..];`).
 
 ## Control flow
 
@@ -56,7 +60,7 @@ The translation refuses a method that also reads its receiver's variable by name
 
 - generic types, and unions without a tag;
 - code in other files (paste it above your model to translate it);
-- slices outside a `for`, pointer parameters, and an optional of an optional;
+- pointers and slices in state, in a struct or as a result, and an optional of an optional;
 - an error union kept in a variable (`const r = f();`, then `r catch ...`), an error as an argument, and `while ... else |err|`;
 - a labeled `switch`, recursion.
 

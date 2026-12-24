@@ -336,7 +336,7 @@ fn explain(ctx: Ctx, m: *const model.Model, file: []const u8, tla_error: []const
         try out.print("  {s}(", .{f.name});
         for (f.params, 0..) |p, k| {
             if (k > 0) try out.writeAll(", ");
-            try out.print("{s}: {s}", .{ p.name, try typeName(a, m, p.ty) });
+            try out.print("{s}: {s}{s}", .{ p.name, p.ptr.text(), try typeName(a, m, p.ty) });
             n = std.math.mul(usize, n, model.domainSize(m, p.ty)) catch std.math.maxInt(usize);
         }
         try out.print(") - {d} argument list{s}", .{ n, if (n == 1) "" else "s" });
