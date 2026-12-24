@@ -14,6 +14,7 @@ tla-zig chỉ có thể thử một số hữu hạn giá trị. Với mỗi ki�
 | `?T` | `null` và mọi giá trị của `T` |
 | `[N]T` | mọi mảng gồm các giá trị của `T` |
 | `struct { ... }` | mọi tổ hợp giá trị của các trường |
+| `union(enum) { ... }` | với mỗi trường, mọi giá trị của payload |
 
 Các miền này áp dụng cho **tham số của action**, **tham số của `init`**, và **trạng thái khai báo `= undefined`**. Trạng thái do code tính ra có thể mang bất kỳ giá trị nào của kiểu: `balance: u8` có thể lên tới 200 nếu các action đưa nó tới đó.
 
@@ -39,4 +40,4 @@ Hãy chặn nó bằng một điều kiện (`if (requests == 3) return;`) hoặ
 
 ## Trường undefined
 
-Một trường để `undefined` trong struct, chẳng hạn một ô chưa dùng của buffer, được đọc như một giá trị hợp lệ cố định: `false`, `0`, trường enum đầu tiên, `null`. Khi đó hai trạng thái chỉ khác nhau ở một ô không ai đọc sẽ là cùng một trạng thái.
+Một trường để `undefined` trong struct, chẳng hạn một ô chưa dùng của buffer, được đọc như một giá trị hợp lệ cố định: `false`, `0`, trường enum đầu tiên, `null`, trường đầu tiên của union. Khi đó hai trạng thái chỉ khác nhau ở một ô không ai đọc sẽ là cùng một trạng thái.

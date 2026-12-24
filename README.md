@@ -135,10 +135,11 @@ Concurrency is modeled the way TLA+ does it: give each worker a program counter 
 | `?T` | `null` and every value of `T` |
 | `[N]T` | every array of values of `T` |
 | `struct { ... }` | every combination of its fields' values |
+| `union(enum) { ... }` | for each field, every value of its payload |
 
 Zig's arbitrary-width integers make the domain part of the type: `amount: u2` tries 0, 1, 2 and 3. Use an enum when the values that matter are not a range. A pass means nothing broke **for these values**.
 
-State can be any struct of these. Structs declared in the model file, with their methods, are checked by both engines (see [`tests/models/struct_methods.zig`](tests/models/struct_methods.zig)). Structs from other files and the standard library are checked by the native engine: a vendored ring buffer, `std.bit_set.IntegerBitSet`, `std.EnumSet`, `std.EnumArray`, `std.atomic.Value`. Import the code you want to check and call it from actions; tla-zig doesn't need it to be written for model checking (see [Testing on real code](#testing-on-real-code)). Fields left `undefined` inside a struct (an unused buffer slot) are read as some fixed valid value. Large states are fine: a model whose state is over 512 slots stores each state as its difference from the state before it, so three Raft nodes with a 10,000-entry log each (about 90,000 slots) take a few bytes per state.
+State can be any struct or tagged union of these. Structs and unions declared in the model file, with their methods, are checked by both engines (see [`tests/models/struct_methods.zig`](tests/models/struct_methods.zig)). Structs from other files and the standard library are checked by the native engine: a vendored ring buffer, `std.bit_set.IntegerBitSet`, `std.EnumSet`, `std.EnumArray`, `std.atomic.Value`. Import the code you want to check and call it from actions; tla-zig doesn't need it to be written for model checking (see [Testing on real code](#testing-on-real-code)). Fields left `undefined` inside a struct (an unused buffer slot) are read as some fixed valid value. Large states are fine: a model whose state is over 512 slots stores each state as its difference from the state before it, so three Raft nodes with a 10,000-entry log each (about 90,000 slots) take a few bytes per state.
 
 Keep the state finite: a counter that only grows never runs out of new states. Cap it with a guard or a constraint. Otherwise the search stops at `--max-states` (1,000,000 by default) and says it didn't finish.
 
@@ -214,14 +215,14 @@ test "the bank never overdraws" {
 
 The native engine runs any Zig that compiles. The translation (used by `--engine tlc|both` and `--emit-tla`) handles the subset models are usually written in, and names the line of anything else:
 
-- `bool`, integers of any width, enums (also with explicit values), optionals, fixed arrays and structs declared in the file, in state, parameters and locals. Structs become TLA+ records: `x.f`, `x.f = v`, `xs[i].f += 1`, `.{ .f = 1 }` with default field values
+- `bool`, integers of any width, enums (also with explicit values), optionals, fixed arrays, structs and tagged unions declared in the file, in state, parameters and locals. Structs become TLA+ records: `x.f`, `x.f = v`, `xs[i].f += 1`, `.{ .f = 1 }` with default field values. Tagged unions become tuples, `<<"open", 2>>`: literals, `==` with a tag, `u.f`, `switch` with `|x|` and `|*x|`, `std.meta.activeTag` and `std.meta.Tag`
 - methods of those structs: `x.method()`, `S.function()`, `self: S`, `*const S` and `*S` receivers, `const Self = @This()`, `self.*`. A `*S` method runs on a copy of the receiver that is written back when it returns (also when it returns an error). The translation refuses a method that also reads its receiver's variable by name, and a `*S` method called in the middle of an expression
 - functions declared inside enums (`self.state.validate()`), type aliases (`const Id = u32;`), `const assert = std.debug.assert;`, local pointers to a place (`const node = &nodes[i];`), struct fields set to `undefined` and filled later
 - `if`/`else` (with `|v|` on optionals), `switch` (statements and expressions, ranges, `else`), `for` over arrays and constant ranges, `while` (unrolled up to 64 times), `break`, `continue`, loop `else`
 - arithmetic with Zig's overflow checks, wrapping (`+%`) and saturating (`+|`) operators, `@as`, `@intCast`, `@truncate`, `@min`, `@max`, `@divTrunc`, `@divFloor`, `@mod`, `@rem`, `@intFromBool`, `@intFromEnum`, `@splat`, `orelse`, `.?`
 - calls to functions in the file (inlined, including ones that change state), `try`, `catch`, `return error.X`, `defer`, `errdefer`, `std.debug.assert`, `@panic`, `unreachable`, `std.math.maxInt`/`minInt`
 
-Not translated yet: unions, generic types, code in other files (the native engine checks it; paste the file above your model to translate it), slices, pointer parameters, `catch |err|`, labeled blocks, recursion. `tla-zig --explain file.zig` tells you whether a file translates.
+Not translated yet: generic types, code in other files (the native engine checks it; paste the file above your model to translate it), slices, pointer parameters, `catch |err|`, labeled blocks, recursion. `tla-zig --explain file.zig` tells you whether a file translates.
 
 ## Testing on real code
 

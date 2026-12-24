@@ -19,7 +19,8 @@ pub const Type = union(enum) {
     error_void,
     /// A type the translation can't name; only fine where its value is unused.
     unknown,
-    /// A struct declared in the model file: an index into `Model.structs`.
+    /// A struct or tagged union in the model file: an index into
+    /// `Model.structs`.
     struct_type: usize,
     /// A type only the native engine checks, such as a struct or a type
     /// from another file; holds the type's source text.
@@ -50,10 +51,17 @@ pub const Enum = struct {
     fields: []const []const u8,
     /// The integer value of each field, as `@intFromEnum` gives it.
     values: []const i128,
+    /// Where it is declared; null for the tag of a `union(enum)`.
+    node: ?Ast.Node.Index = null,
 };
 
+/// A struct, or a tagged union when `tag` is set.
 pub const Struct = struct {
     name: []const u8,
+    node: Ast.Node.Index,
+    /// For a union: its tag, an index into `Model.enums`. A field without a
+    /// payload has the type `void`.
+    tag: ?usize = null,
     fields: []const Field,
     /// False when a field has a type tla-zig can't translate: the struct is
     /// then left to the native engine.
@@ -217,7 +225,18 @@ pub const Error = error{ ModelError, OutOfMemory };
 fn isStructDecl(t: *const Ast, node: Ast.Node.Index) bool {
     var buf: [2]Ast.Node.Index = undefined;
     const cd = t.fullContainerDecl(&buf, node) orelse return false;
-    return t.tokenTag(cd.ast.main_token) == .keyword_struct;
+    return switch (t.tokenTag(cd.ast.main_token)) {
+        .keyword_struct, .keyword_union => true,
+        else => false,
+    };
+}
+
+/// `U` in `std.meta.Tag(U)`.
+pub fn tagOfArg(t: *const Ast, node: Ast.Node.Index) ?Ast.Node.Index {
+    var buf: [1]Ast.Node.Index = undefined;
+    const call = t.fullCall(&buf, node) orelse return null;
+    if (call.ast.params.len != 1 or !std.mem.eql(u8, t.getNodeSource(call.ast.fn_expr), "std.meta.Tag")) return null;
+    return call.ast.params[0];
 }
 
 const Reader = struct {
@@ -299,8 +318,47 @@ const Reader = struct {
         };
     }
 
+    /// The type of an enum, struct or union written in place, as in
+    /// `active: struct { owner: u2 }`.
+    fn inPlace(r: *Reader, node: Ast.Node.Index) Error!Type {
+        for (r.enums.items, 0..) |e, i| if (e.node == node) return .{ .enum_type = i };
+        if (!isStructDecl(r.tree, node)) {
+            const e = try r.enumDecl("enum", node) orelse
+                return r.fail(node, "tla-zig can't check values of this type", .{});
+            try r.enums.append(r.a, e);
+            return .{ .enum_type = r.enums.items.len - 1 };
+        }
+        const i = for (r.structs.items, 0..) |x, i| {
+            if (x.node == node) break i;
+        } else blk: {
+            var buf: [2]Ast.Node.Index = undefined;
+            const kind = r.tree.tokenSlice(r.tree.fullContainerDecl(&buf, node).?.ast.main_token);
+            try r.structs.append(r.a, .{ .name = kind, .node = node, .fields = &.{}, .ok = false });
+            break :blk r.structs.items.len - 1;
+        };
+        try r.readStruct(i);
+        const x = r.structs.items[i];
+        if (!x.ok) return r.fail(node, "{s}", .{x.why});
+        return .{ .struct_type = i };
+    }
+
+    fn readStruct(r: *Reader, i: usize) Error!void {
+        const x = r.structs.items[i];
+        if (x.ok) return;
+        // Reading it can add in-place types, which moves the list.
+        const read_now = try r.structDecl(x.name, x.node);
+        r.structs.items[i] = read_now;
+    }
+
     pub fn resolveType(r: *Reader, node: Ast.Node.Index) Error!Type {
         const t = r.tree;
+        var cbuf: [2]Ast.Node.Index = undefined;
+        if (t.fullContainerDecl(&cbuf, node) != null) return r.inPlace(node);
+        if (tagOfArg(t, node)) |arg| {
+            const ty = try r.resolveType(arg);
+            if (ty == .struct_type) if (r.structs.items[ty.struct_type].tag) |e| return .{ .enum_type = e };
+            return r.fail(node, "std.meta.Tag needs a tagged union", .{});
+        }
         switch (t.nodeTag(node)) {
             .identifier => {
                 const name = t.tokenSlice(t.nodeMainToken(node));
@@ -325,10 +383,10 @@ const Reader = struct {
                     }
                 };
                 for (r.structs.items, 0..) |x, i| if (std.mem.eql(u8, x.name, name)) {
-                    if (!x.ok) return r.fail(node, "tla-zig can't translate struct `{s}`: {s}", .{ name, x.why });
+                    if (!x.ok) return r.fail(node, "tla-zig can't translate `{s}`: {s}", .{ name, x.why });
                     return .{ .struct_type = i };
                 };
-                return r.fail(node, "tla-zig can't check values of type `{s}`; use bool, an integer type, an enum declared in this file, an optional or an array", .{name});
+                return r.fail(node, "tla-zig can't check values of type `{s}`; use bool, an integer type, an enum, a struct or a tagged union declared in this file, an optional or an array", .{name});
             },
             .optional_type => {
                 const child = try r.a.create(Type);
@@ -371,7 +429,7 @@ const Reader = struct {
             try values.append(r.a, next);
             next += 1;
         }
-        return .{ .name = name, .fields = fields.items, .values = values.items };
+        return .{ .name = name, .fields = fields.items, .values = values.items, .node = node };
     }
 
     /// A function declared at the top of the file. `null` for one tla-zig
@@ -476,6 +534,9 @@ const Reader = struct {
         var fields: std.ArrayList(Struct.Field) = .empty;
         var ok = true;
         var why: []const u8 = "";
+        const is_union = t.tokenTag(cd.ast.main_token) == .keyword_union;
+        var tag_names: std.ArrayList([]const u8) = .empty;
+        var tag_values: std.ArrayList(i128) = .empty;
         var self_names: std.ArrayList([]const u8) = .empty;
         for (cd.ast.members) |member| {
             if (t.fullVarDecl(member)) |vd| {
@@ -484,16 +545,33 @@ const Reader = struct {
                     try self_names.append(r.a, t.tokenSlice(vd.ast.mut_token + 1));
                 continue;
             }
-            const cf = t.fullContainerField(member) orelse continue;
+            var cf = t.fullContainerField(member) orelse continue;
             if (cf.comptime_token != null) continue;
+            if (is_union) {
+                cf.convertToNonTupleLike(t);
+                const last: i128 = if (tag_values.items.len > 0) tag_values.items[tag_values.items.len - 1] else -1;
+                const value = if (cf.ast.value_expr.unwrap()) |v| r.intLiteral(v) orelse {
+                    ok = false;
+                    why = "its tag values must be number literals";
+                    continue;
+                } else last + 1;
+                try tag_names.append(r.a, t.tokenSlice(cf.ast.main_token));
+                try tag_values.append(r.a, value);
+                if (cf.ast.type_expr.unwrap() == null) {
+                    try fields.append(r.a, .{ .name = t.tokenSlice(cf.ast.main_token), .ty = .void, .default = null });
+                    continue;
+                }
+            }
             const type_node = cf.ast.type_expr.unwrap() orelse {
                 ok = false;
                 why = "a field has no type";
                 continue;
             };
             var d: Diagnostic = .{};
-            var sub: Reader = .{ .a = r.a, .tree = r.tree, .diag = &d, .enums = r.enums, .structs = r.structs, .consts = r.consts };
-            const ty = sub.resolveType(type_node) catch |err| switch (err) {
+            const outer = r.diag;
+            r.diag = &d;
+            defer r.diag = outer;
+            const ty = r.resolveType(type_node) catch |err| switch (err) {
                 error.ModelError => {
                     if (ok) why = try std.fmt.allocPrint(r.a, "field `{s}`: {s}", .{ t.tokenSlice(cf.ast.main_token), d.message });
                     ok = false;
@@ -501,9 +579,29 @@ const Reader = struct {
                 },
                 else => return err,
             };
-            try fields.append(r.a, .{ .name = t.tokenSlice(cf.ast.main_token), .ty = ty, .default = cf.ast.value_expr.unwrap() });
+            try fields.append(r.a, .{ .name = t.tokenSlice(cf.ast.main_token), .ty = ty, .default = if (is_union) null else cf.ast.value_expr.unwrap() });
         }
-        return .{ .name = name, .fields = fields.items, .ok = ok, .self_names = self_names.items, .why = why };
+        var tag: ?usize = null;
+        if (is_union and ok) {
+            if (cd.ast.enum_token != null) {
+                // `union(enum)`: the tag is an enum of its own.
+                try r.enums.append(r.a, .{ .name = "enum", .fields = tag_names.items, .values = tag_values.items });
+                tag = r.enums.items.len - 1;
+            } else if (cd.ast.arg.unwrap()) |arg| {
+                const ty = r.resolveType(arg) catch |err| switch (err) {
+                    error.ModelError => Type.unknown,
+                    else => return err,
+                };
+                if (ty == .enum_type) tag = ty.enum_type else {
+                    ok = false;
+                    why = "its tag must be an enum declared in this file";
+                }
+            } else {
+                ok = false;
+                why = "it has no tag, so its active field is unknown; write `union(enum)`";
+            }
+        }
+        return .{ .name = name, .node = node, .tag = tag, .fields = fields.items, .ok = ok, .self_names = self_names.items, .why = why };
     }
 
     fn intLiteral(r: *Reader, node: Ast.Node.Index) ?i128 {
@@ -593,8 +691,6 @@ pub fn read(a: Allocator, tree: *const Ast, path: []const u8, diag: *Diagnostic)
 
     // First pass: enums, structs and constants, so types can name them.
     var config_node: ?Ast.Node.Index = null;
-    var struct_nodes: std.ArrayList(Ast.Node.Index) = .empty;
-    var enum_nodes: std.ArrayList(Ast.Node.Index) = .empty;
     for (t.rootDecls()) |decl| {
         const vd = t.fullVarDecl(decl) orelse continue;
         if (t.tokenTag(vd.ast.mut_token) != .keyword_const) continue;
@@ -606,12 +702,10 @@ pub fn read(a: Allocator, tree: *const Ast, path: []const u8, diag: *Diagnostic)
         }
         if (try r.enumDecl(name, init_node)) |e| {
             try r.enums.append(a, e);
-            try enum_nodes.append(a, init_node);
             continue;
         }
         if (isStructDecl(t, init_node)) {
-            try r.structs.append(a, .{ .name = name, .fields = &.{}, .ok = false });
-            try struct_nodes.append(a, init_node);
+            try r.structs.append(a, .{ .name = name, .node = init_node, .fields = &.{}, .ok = false });
             continue;
         }
         try r.consts.append(a, .{ .name = name, .node = init_node, .ty = vd.ast.type_node.unwrap() });
@@ -619,12 +713,9 @@ pub fn read(a: Allocator, tree: *const Ast, path: []const u8, diag: *Diagnostic)
 
     // Struct fields, once every struct's name is known. A struct whose
     // field names a struct declared below it is read on a later round.
-    var round: usize = 0;
-    while (round <= struct_nodes.items.len) : (round += 1) {
-        for (struct_nodes.items, 0..) |n, i| {
-            if (r.structs.items[i].ok) continue;
-            r.structs.items[i] = try r.structDecl(r.structs.items[i].name, n);
-        }
+    const named = r.structs.items.len;
+    for (0..named + 1) |_| {
+        for (0..named) |i| try r.readStruct(i);
     }
 
     const config: Config = if (config_node) |n| try r.readConfig(n) else .{};
@@ -656,10 +747,11 @@ pub fn read(a: Allocator, tree: *const Ast, path: []const u8, diag: *Diagnostic)
     }
 
     // Methods of the structs the translation can handle.
-    for (struct_nodes.items, 0..) |n, si| {
+    var si: usize = 0;
+    while (si < r.structs.items.len) : (si += 1) {
         if (!r.structs.items[si].ok) continue;
         var buf: [2]Ast.Node.Index = undefined;
-        const cd = t.fullContainerDecl(&buf, n).?;
+        const cd = t.fullContainerDecl(&buf, r.structs.items[si].node).?;
         r.this = si;
         defer r.this = null;
         for (cd.ast.members) |member| {
@@ -668,9 +760,10 @@ pub fn read(a: Allocator, tree: *const Ast, path: []const u8, diag: *Diagnostic)
         }
     }
     // Functions declared inside enums.
-    for (enum_nodes.items, 0..) |n, ei| {
+    var ei: usize = 0;
+    while (ei < r.enums.items.len) : (ei += 1) {
         var buf: [2]Ast.Node.Index = undefined;
-        const cd = t.fullContainerDecl(&buf, n).?;
+        const cd = t.fullContainerDecl(&buf, r.enums.items[ei].node orelse continue).?;
         for (cd.ast.members) |member| {
             if (t.nodeTag(member) != .fn_decl) continue;
             if (try r.readMethod(member, .{ .enum_type = ei })) |f| try fns.append(a, f);
@@ -779,6 +872,15 @@ pub fn domainSize(m: *const Model, t: Type) usize {
             break :blk n;
         },
         .struct_type => |x| blk: {
+            if (m.structs[x].tag != null) {
+                var n: usize = 0;
+                for (m.structs[x].fields) |f| {
+                    const k = if (f.ty == .void) 1 else domainSize(m, f.ty);
+                    if (k == 0) break :blk 0;
+                    n = @min(cap, n + k);
+                }
+                break :blk n;
+            }
             var n: usize = 1;
             for (m.structs[x].fields) |f| n = @min(cap, n * domainSize(m, f.ty));
             break :blk n;

@@ -11,13 +11,15 @@ Engine native chạy mọi code Zig biên dịch được. Bản dịch, dùng b
 
 ## Kiểu
 
-- `bool`, số nguyên độ rộng bất kỳ, enum (kể cả có giá trị tường minh), optional, mảng cố định, và struct khai báo trong file, dùng trong trạng thái, tham số và biến cục bộ.
+- `bool`, số nguyên độ rộng bất kỳ, enum (kể cả có giá trị tường minh), optional, mảng cố định, struct và tagged union khai báo trong file, dùng trong trạng thái, tham số và biến cục bộ.
 - Struct trở thành record của TLA+: `x.f`, `x.f = v`, `xs[i].f += 1`, và `.{ .f = 1 }` với giá trị mặc định của trường.
+- Tagged union trở thành tuple, `<<"idle">>` hoặc `<<"open", 2>>`: `.{ .open = 2 }`, `.idle`, `u == .open`, `u.open`, `std.meta.activeTag(u)` và `std.meta.Tag(U)`.
+- Enum, struct và union viết tại chỗ, như `open: struct { id: u2 }`.
 - Bí danh kiểu như `const Id = u32;`.
 
 ## Method
 
-- `x.method()`, `S.function()`, receiver `self: S`, `*const S` và `*S`, `const Self = @This()`, `self.*`.
+- Trên struct và union: `x.method()`, `S.function()`, receiver `self: S`, `*const S` và `*S`, `const Self = @This()`, `self.*`.
 - Hàm khai báo bên trong enum, như `self.state.validate()`.
 - Method nhận `*S` chạy trên một bản sao của receiver, được ghi trở lại khi method trả về, kể cả khi trả về error.
 - Con trỏ cục bộ tới một vị trí: `const node = &nodes[i];`.
@@ -28,7 +30,7 @@ Bản dịch từ chối method vừa đọc biến của receiver bằng tên, 
 
 - `if` và `else`, kể cả `|v|` trên optional.
 - Action trả về giá trị thuộc các kiểu này; bản thân giá trị bị bỏ đi.
-- `switch`, dưới dạng câu lệnh và biểu thức, có khoảng và `else`, hoặc không có `else` nhưng bao hết mọi giá trị.
+- `switch`, dưới dạng câu lệnh và biểu thức, có khoảng và `else`, hoặc không có `else` nhưng bao hết mọi giá trị. Các nhánh có thể bắt giá trị bằng `|x|`, và trong câu lệnh thì cả `|*x|`.
 - `for` trên mảng và khoảng hằng, và `while`, được trải ra tối đa 64 lần.
 - `break`, `continue`, `else` của vòng lặp.
 
@@ -47,7 +49,7 @@ Bản dịch từ chối method vừa đọc biến của receiver bằng tên, 
 
 ## Chưa dịch được
 
-- union và kiểu generic;
+- kiểu generic, và union không có tag;
 - code ở file khác (dán nó lên trên model để dịch);
 - slice và tham số con trỏ;
 - `catch |err|`, block có nhãn, đệ quy.

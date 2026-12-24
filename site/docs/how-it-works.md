@@ -20,7 +20,7 @@ The CLI writes a small Zig project whose `main` imports your model and calls `tl
 
 ### States as numbers
 
-A state is the values of all the `pub var`s. The engine encodes it into a flat array of integers: one slot per scalar, recursively through arrays, optionals and struct fields. Undefined bytes inside a struct are normalized (an integer is truncated to its type, an invalid enum tag becomes the first field), so the same logical state always encodes the same way.
+A state is the values of all the `pub var`s. The engine encodes it into a flat array of integers: one slot per scalar, recursively through arrays, optionals and struct fields. A union takes a slot for its tag and enough for its largest payload. Undefined bytes inside a struct are normalized (an integer is truncated to its type, an invalid enum tag becomes the first field), so the same logical state always encodes the same way.
 
 To run an action, the engine decodes a state into your real globals, calls the function, and encodes the globals again. If nothing changed, the call was not a step.
 

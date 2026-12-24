@@ -29,3 +29,9 @@ struct_methods          0
 struct_errdefer         1
 struct_self             1
 real_patterns           1
+union_leases            0
+union_args              1
+union_inactive          1
+switch_values           0
+union_undefined         0
+union_returned          0

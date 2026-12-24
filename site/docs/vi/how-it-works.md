@@ -20,7 +20,7 @@ CLI ghi ra một dự án Zig nhỏ có `main` import model của bạn và gọ
 
 ### Trạng thái là các con số
 
-Một trạng thái là giá trị của tất cả các `pub var`. Engine mã hóa nó thành một mảng số nguyên phẳng: mỗi giá trị đơn một ô, đệ quy qua mảng, optional và trường struct. Các byte undefined trong struct được chuẩn hóa (số nguyên được cắt về đúng kiểu, tag enum không hợp lệ thành trường đầu tiên), nên cùng một trạng thái logic luôn được mã hóa giống nhau.
+Một trạng thái là giá trị của tất cả các `pub var`. Engine mã hóa nó thành một mảng số nguyên phẳng: mỗi giá trị đơn một ô, đệ quy qua mảng, optional và trường struct. Một union chiếm một ô cho tag và đủ ô cho payload lớn nhất. Các byte undefined trong struct được chuẩn hóa (số nguyên được cắt về đúng kiểu, tag enum không hợp lệ thành trường đầu tiên), nên cùng một trạng thái logic luôn được mã hóa giống nhau.
 
 Để chạy một action, engine giải mã trạng thái vào các biến toàn cục thật của bạn, gọi hàm, rồi mã hóa lại các biến đó. Nếu không có gì thay đổi, lời gọi đó không phải một bước.
 

@@ -21,7 +21,13 @@ Mỗi `pub var` là một biến trạng thái. Kiểu của nó quyết định
 
 [[code]]
 
-Trạng thái có thể là `bool`, số nguyên, enum, optional, mảng hoặc struct, lồng nhau sâu tùy ý. Xem [Các giá trị tla-zig thử](doc:values).
+Trạng thái có thể là `bool`, số nguyên, enum, optional, mảng, struct hoặc tagged union, lồng nhau sâu tùy ý (optional chỉ chứa một giá trị đơn: `bool`, số nguyên hoặc enum). Xem [Các giá trị tla-zig thử](doc:values).
+
+Tagged union là trạng thái như mọi kiểu khác, và nói rõ hơn struct gồm nhiều optional rằng dữ liệu nào tồn tại khi nào:
+
+[[code]]
+
+Trace in nó đúng như bạn viết: `conn = .idle`, `conn = .{ .open = 2 }`. Đọc payload của một trường không active là panic, nên được báo. Union phải có tag: `union(enum)` hoặc `union(SomeEnum)`.
 
 ### Bắt đầu từ mọi giá trị
 

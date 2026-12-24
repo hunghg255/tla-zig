@@ -106,6 +106,14 @@ export function formatValue(v, prev) {
     const parts = v.keys.map((k, i) => `.${k} = ${formatValue(v.vals[i], same && prev.keys.includes(k) ? prev.get(k) : undefined)}`);
     return `.{ ${parts.join(", ")} }`;
   }
+  if (v instanceof Fn && v.lo === 1 && v.items.length > 0) {
+    // A tagged union: <<"idle">> or <<"active", 2>>. Arrays start at 0.
+    const [tag, payload] = v.items;
+    if (v.items.length === 1) return mark(`.${tag}`);
+    const same = prev instanceof Fn && prev.items[0] === tag;
+    const s = `.{ .${tag} = ${formatValue(payload, same ? prev.items[1] : undefined)} }`;
+    return same ? s : mark(s);
+  }
   if (v instanceof Fn) {
     if (v.items.length === 0) return mark(".{}");
     const same = prev instanceof Fn && prev.items.length === v.items.length;
@@ -454,6 +462,12 @@ class Parser {
       const items = [];
       if (!this.is("}")) {
         items.push(this.expr());
+        if (this.is(":")) {
+          this.i++;
+          const bs = this.binders();
+          this.expect("}");
+          return { k: "setMap", e: items[0], bs };
+        }
         while (this.is(",")) {
           this.i++;
           items.push(this.expr());
@@ -669,6 +683,15 @@ class Model {
           const v = this.value(x, env, ctx);
           if (!items.some((y) => eq(y, v))) items.push(v);
         }
+        return new TSet(items);
+      }
+      case "setMap": {
+        const items = [];
+        this.bindAll(e.bs, env, ctx, (sub) => {
+          const v = this.value(e.e, sub, ctx);
+          if (!items.some((y) => eq(y, v))) items.push(v);
+          return false;
+        });
         return new TSet(items);
       }
       case "rec":

@@ -13,13 +13,15 @@ TLA+ translation: not possible (model.zig:27: tla-zig can't translate `nodes[i +
 
 ## Types
 
-- `bool`, integers of any width, enums (also with explicit values), optionals, fixed arrays, and structs declared in the file, in state, parameters and locals.
+- `bool`, integers of any width, enums (also with explicit values), optionals, fixed arrays, and structs and tagged unions declared in the file, in state, parameters and locals.
 - Structs become TLA+ records: `x.f`, `x.f = v`, `xs[i].f += 1`, and `.{ .f = 1 }` with default field values.
+- Tagged unions become tuples, `<<"idle">>` or `<<"open", 2>>`: `.{ .open = 2 }`, `.idle`, `u == .open`, `u.open`, `std.meta.activeTag(u)` and `std.meta.Tag(U)`.
+- Enums, structs and unions written in place, such as `open: struct { id: u2 }`.
 - Type aliases such as `const Id = u32;`.
 
 ## Methods
 
-- `x.method()`, `S.function()`, `self: S`, `*const S` and `*S` receivers, `const Self = @This()`, `self.*`.
+- On structs and unions: `x.method()`, `S.function()`, `self: S`, `*const S` and `*S` receivers, `const Self = @This()`, `self.*`.
 - Functions declared inside enums, such as `self.state.validate()`.
 - A `*S` method runs on a copy of the receiver that is written back when it returns, also when it returns an error.
 - Local pointers to a place: `const node = &nodes[i];`.
@@ -30,7 +32,7 @@ The translation refuses a method that also reads its receiver's variable by name
 
 - `if` and `else`, including `|v|` on optionals.
 - Actions that return a value of any of these types; the value itself is dropped.
-- `switch`, as a statement and as an expression, with ranges and `else`, or covering every value without one.
+- `switch`, as a statement and as an expression, with ranges and `else`, or covering every value without one. Prongs can capture `|x|`, and in a statement also `|*x|`.
 - `for` over arrays and constant ranges, and `while`, unrolled up to 64 times.
 - `break`, `continue`, loop `else`.
 
@@ -49,7 +51,7 @@ The translation refuses a method that also reads its receiver's variable by name
 
 ## Not translated yet
 
-- unions and generic types;
+- generic types, and unions without a tag;
 - code in other files (paste it above your model to translate it);
 - slices and pointer parameters;
 - `catch |err|`, labeled blocks, recursion.

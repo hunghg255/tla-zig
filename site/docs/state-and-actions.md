@@ -25,7 +25,30 @@ pub var holder: ?Worker = null;
 pub var in_critical: [2]bool = .{ false, false };
 ```
 
-State can be a `bool`, an integer, an enum, an optional, an array or a struct, nested as deep as you like. See [The values tla-zig tries](doc:values).
+State can be a `bool`, an integer, an enum, an optional, an array, a struct or a tagged union, nested as deep as you like (an optional holds a single value: a `bool`, an integer or an enum). See [The values tla-zig tries](doc:values).
+
+A tagged union is state like any other type, and a union says better than a struct of optionals which data exists when:
+
+```zig
+pub const Conn = union(enum) {
+    idle,
+    connecting: struct { attempt: u2 },
+    open: u2,
+};
+
+pub var conn: Conn = .idle;
+
+pub fn retry() void {
+    switch (conn) {
+        .connecting => |*c| if (c.attempt < 3) {
+            c.attempt += 1;
+        },
+        else => {},
+    }
+}
+```
+
+A trace shows it as you would write it: `conn = .idle`, `conn = .{ .open = 2 }`. Reading the payload of a field that isn't active is a panic, so it is reported. The union needs a tag: `union(enum)` or `union(SomeEnum)`.
 
 ### Starting from every value
 

@@ -14,6 +14,7 @@ tla-zig can only try finitely many values. For each type it uses a fixed domain:
 | `?T` | `null` and every value of `T` |
 | `[N]T` | every array of values of `T` |
 | `struct { ... }` | every combination of its fields' values |
+| `union(enum) { ... }` | for each field, every value of its payload |
 
 These domains apply to **action parameters**, to **`init` parameters**, and to **state declared `= undefined`**. State that the code computes can hold any value of its type: `balance: u8` can reach 200 if your actions get it there.
 
@@ -48,4 +49,4 @@ Cap it with a guard (`if (requests == 3) return;`) or with a [constraint](doc:te
 
 ## Undefined fields
 
-A field left `undefined` inside a struct, such as an unused slot of a buffer, is read as some fixed valid value: `false`, `0`, the first enum field, `null`. Two states that differ only in a slot nobody reads are then the same state.
+A field left `undefined` inside a struct, such as an unused slot of a buffer, is read as some fixed valid value: `false`, `0`, the first enum field, `null`, the first field of a union. Two states that differ only in a slot nobody reads are then the same state.

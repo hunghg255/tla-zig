@@ -43,12 +43,15 @@ may `@import` the real code.
 
 Values tried: bool both; u0..u3 / i1..i3 every value; wider ints 0..3 or
 -3..3; enums every field; ?T adds null; [N]T every combination; structs
-every combination of fields. Choose narrow types (`u2`, an enum) so the
+every combination of fields; tagged unions every payload of every field.
+Choose narrow types (`u2`, an enum) so the
 values that matter are tried.
 
-State may be a struct. Structs declared in the model file, and their
+State may be a struct or a tagged union (`union(enum)`; reading an inactive
+field is a panic; `?Union` is not supported, so add an empty field such as
+`idle`). Structs and unions declared in the model file, and their
 methods (`self: S`, `*const S`, `*S`, `Self = @This()`), work in both
-engines; they become TLA+ records. Structs from other files or std
+engines; they become TLA+ records and tuples. Structs from other files or std
 (`std.EnumSet`, `std.bit_set.IntegerBitSet`, a vendored ring buffer) work in
 the native engine: import the real code and call it from actions. Don't let a
 `*S` method read its receiver's state variable by name, and call `*S`

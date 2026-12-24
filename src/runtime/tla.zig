@@ -116,14 +116,14 @@ fn domainOf(comptime T: type) []const T {
                 const final = arr;
                 return &final;
             },
-            .@"struct" => {
+            .@"struct", .@"union" => {
                 var arr: [domainLen(T)]T = undefined;
                 for (&arr, 0..) |*v, i| v.* = valueAt(T, i);
                 const final = arr;
                 return &final;
             },
             else => @compileError("tla-zig: no finite set of values for type " ++ @typeName(T) ++
-                "; use bool, an integer type, an enum, an optional, an array or a struct of these"),
+                "; use bool, an integer type, an enum, an optional, an array, a struct or a tagged union of these"),
         }
     }
 }
@@ -160,9 +160,22 @@ pub fn domainLen(comptime T: type) usize {
             inline for (comptime stateFields(T)) |f| n *= domainLen(s.field_types[f]);
             break :blk n;
         },
+        // No payload: `idle` in `union(enum) { idle, active: u2 }`.
+        .void => 1,
+        .@"union" => |u| blk: {
+            requireTag(T);
+            var n: usize = 0;
+            inline for (u.field_types) |F| n += domainLen(F);
+            break :blk n;
+        },
         else => @compileError("tla-zig: no finite set of values for type " ++ @typeName(T) ++
-            "; use bool, an integer type, an enum, an optional, an array or a struct of these"),
+            "; use bool, an integer type, an enum, an optional, an array, a struct or a tagged union of these"),
     };
+}
+
+fn requireTag(comptime T: type) void {
+    if (@typeInfo(T).@"union".tag_type == null) @compileError("tla-zig: " ++ @typeName(T) ++
+        " has no tag, so its active field is unknown; write `union(enum)`");
 }
 
 /// A function that returns a value is called only if it has at most this
@@ -189,6 +202,13 @@ fn domainSize(comptime T: type) ?usize {
             .@"struct" => |s| blk: {
                 var n: usize = 1;
                 for (stateFields(T)) |f| n = @min(n * (domainSize(s.field_types[f]) orelse return null), max_value_combos + 1);
+                break :blk n;
+            },
+            .void => 1,
+            .@"union" => |u| blk: {
+                if (u.tag_type == null) return null;
+                var n: usize = 0;
+                for (u.field_types) |F| n = @min(n + (domainSize(F) orelse return null), max_value_combos + 1);
                 break :blk n;
             },
             else => return null,
@@ -230,6 +250,16 @@ pub fn valueAt(comptime T: type, i: usize) T {
             }
             return r;
         },
+        .void => return {},
+        .@"union" => |u| {
+            var rest = i;
+            inline for (u.field_names, u.field_types) |n, F| {
+                const d = domainLen(F);
+                if (rest < d) return @unionInit(T, n, valueAt(F, rest));
+                rest -= d;
+            }
+            unreachable;
+        },
         else => comptime unreachable,
     }
 }
@@ -253,8 +283,16 @@ fn slotCount(comptime T: type) usize {
             inline for (comptime stateFields(T)) |f| n += slotCount(s.field_types[f]);
             break :blk n;
         },
+        .void => 0,
+        // The active field's index, then room for the largest payload.
+        .@"union" => |u| blk: {
+            requireTag(T);
+            var n: usize = 0;
+            inline for (u.field_types) |F| n = @max(n, slotCount(F));
+            break :blk 1 + n;
+        },
         else => @compileError("tla-zig: state of type " ++ @typeName(T) ++
-            " is not supported; use bool, an integer type, an enum, an optional, an array or a struct of these"),
+            " is not supported; use bool, an integer type, an enum, an optional, an array, a struct or a tagged union of these"),
     };
 }
 
@@ -295,6 +333,32 @@ fn decodeScalar(comptime T: type, s: i64) T {
     };
 }
 
+/// The slots of one fixed value of `T`.
+fn encodeBlank(comptime T: type, out: []i64) void {
+    switch (@typeInfo(T)) {
+        .@"enum" => |e| out[0] = encodeScalar(T, @field(T, e.field_names[0])),
+        .optional => out[0] = null_slot,
+        .array => |a| {
+            const k = comptime slotCount(a.child);
+            for (0..a.len) |i| encodeBlank(a.child, out[i * k ..][0..k]);
+        },
+        .@"struct" => |s| {
+            comptime var at: usize = 0;
+            inline for (comptime stateFields(T)) |f| {
+                const k = comptime slotCount(s.field_types[f]);
+                encodeBlank(s.field_types[f], out[at .. at + k]);
+                at += k;
+            }
+        },
+        .@"union" => |u| {
+            @memset(out, 0);
+            encodeBlank(u.field_types[0], out[1 .. 1 + comptime slotCount(u.field_types[0])]);
+        },
+        .void => {},
+        else => out[0] = 0,
+    }
+}
+
 fn encode(comptime T: type, v: *const T, out: []i64) void {
     switch (@typeInfo(T)) {
         .optional => |o| out[0] = if (v.*) |x| encodeScalar(o.child, x) else null_slot,
@@ -315,6 +379,20 @@ fn encode(comptime T: type, v: *const T, out: []i64) void {
                 } else encode(F, &@field(v, s.field_names[f]), out[at .. at + k]);
                 at += k;
             }
+        },
+        .void => {},
+        .@"union" => |u| {
+            const raw = @backingInt(@as(u.tag_type.?, v.*));
+            // The rest stays 0, so equal values have equal slots.
+            @memset(out, 0);
+            inline for (u.field_names, u.field_types, 0..) |n, F, i| {
+                if (raw == @backingInt(@field(u.tag_type.?, n))) {
+                    out[0] = i;
+                    encode(F, &@field(v, n), out[1 .. 1 + comptime slotCount(F)]);
+                    return;
+                }
+            }
+            encodeBlank(T, out); // left `undefined`
         },
         else => out[0] = encodeScalar(T, v.*),
     }
@@ -339,6 +417,14 @@ fn decode(comptime T: type, r: *T, in: []const i64) void {
                     @field(r, s.field_names[f]) = x;
                 } else decode(F, &@field(r, s.field_names[f]), in[at .. at + k]);
                 at += k;
+            }
+        },
+        .void => {},
+        .@"union" => |u| inline for (u.field_names, u.field_types, 0..) |n, F, i| {
+            if (in[0] == i) {
+                r.* = @unionInit(T, n, undefined);
+                decode(F, &@field(r, n), in[1 .. 1 + comptime slotCount(F)]);
+                return;
             }
         },
         else => r.* = decodeScalar(T, in[0]),
@@ -377,6 +463,15 @@ pub fn formatValue(comptime T: type, v: T, w: *Writer) Writer.Error!void {
                 try formatValue(s.field_types[f], @field(v, s.field_names[f]), w);
             }
             try w.writeAll(" }");
+        },
+        .@"union" => switch (v) {
+            inline else => |x, tag| if (@TypeOf(x) == void)
+                try w.print(".{s}", .{@tagName(tag)})
+            else {
+                try w.print(".{{ .{s} = ", .{@tagName(tag)});
+                try formatValue(@TypeOf(x), x, w);
+                try w.writeAll(" }");
+            },
         },
         else => try w.writeAll("?"),
     }
