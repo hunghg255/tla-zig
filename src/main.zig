@@ -563,7 +563,7 @@ fn runTlc(ctx: Ctx, opts: Options, o: translate.Output, abs_path: []const u8, st
     defer Io.Dir.cwd().deleteTree(ctx.io, states_path) catch {};
     const tmp = try std.fmt.allocPrint(a, "-Djava.io.tmpdir={s}", .{states});
     const res = std.process.run(a, ctx.io, .{
-        .argv = &.{ opts.java, "-XX:+UseParallelGC", tmp, "-cp", jar, "tlc2.TLC", "-workers", "1", "-cleanup", "-metadir", states, "-config", cfg_file, tla_file },
+        .argv = &.{ opts.java, "-XX:+UseParallelGC", tmp, "-Xss32m", "-cp", jar, "tlc2.TLC", "-workers", "1", "-cleanup", "-metadir", states, "-config", cfg_file, tla_file },
         .cwd = .{ .path = dir },
     }) catch |err| {
         try out.print("tla-zig: couldn't run `{s}`: {t}. TLC needs Java 11 or later.\n", .{ opts.java, err });

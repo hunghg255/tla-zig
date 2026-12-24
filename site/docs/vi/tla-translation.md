@@ -24,15 +24,16 @@ Engine native chạy mọi code Zig biên dịch được. Bản dịch, dùng b
 - Method nhận `*S` chạy trên một bản sao của receiver, được ghi trở lại khi method trả về, kể cả khi trả về error.
 - Con trỏ cục bộ tới một vị trí: `const node = &nodes[i];`.
 
-Bản dịch từ chối method vừa đọc biến của receiver bằng tên, và method nhận `*S` được gọi ở giữa một biểu thức. Hãy gọi nó trong một câu lệnh riêng.
+Bản dịch từ chối method vừa đọc biến của receiver bằng tên, và method nhận `*S` được gọi sâu trong một biểu thức, ví dụ trong tham số của một lời gọi khác. Hãy gọi nó trong một câu lệnh riêng.
 
 ## Luồng điều khiển
 
 - `if` và `else`, kể cả `|v|` trên optional, và trong câu lệnh thì cả `|*v|`.
 - Action trả về giá trị thuộc các kiểu này; bản thân giá trị bị bỏ đi.
 - `switch`, dưới dạng câu lệnh và biểu thức, có khoảng và `else`, hoặc không có `else` nhưng bao hết mọi giá trị. Các nhánh có thể bắt giá trị bằng `|x|`, và trong câu lệnh thì cả `|*x|`.
-- `for` trên mảng và khoảng hằng, và `while`, được trải ra tối đa 64 lần.
+- `for` trên mảng và khoảng hằng, và `while`, được trải ra tối đa 64 lần, hoặc ít hơn khi các điều kiện cho thấy nó kết thúc sớm hơn.
 - `break`, `continue`, `else` của vòng lặp.
+- Lời gọi có thay đổi trạng thái nằm trong điều kiện: `if (pop()) |v|`, `while (pop()) |v|`, `if (!tryLock()) return;`, `switch (try next())`, và ở cả hai vế của `and` và `or`.
 
 ## Biểu thức
 

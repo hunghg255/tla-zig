@@ -26,15 +26,16 @@ TLA+ translation: not possible (model.zig:27: tla-zig can't translate `nodes[i +
 - A `*S` method runs on a copy of the receiver that is written back when it returns, also when it returns an error.
 - Local pointers to a place: `const node = &nodes[i];`.
 
-The translation refuses a method that also reads its receiver's variable by name, and a `*S` method called in the middle of an expression. Call it in its own statement.
+The translation refuses a method that also reads its receiver's variable by name, and a `*S` method called deep inside an expression, such as in the arguments of another call. Call it in its own statement.
 
 ## Control flow
 
 - `if` and `else`, including `|v|` on optionals, and in a statement also `|*v|`.
 - Actions that return a value of any of these types; the value itself is dropped.
 - `switch`, as a statement and as an expression, with ranges and `else`, or covering every value without one. Prongs can capture `|x|`, and in a statement also `|*x|`.
-- `for` over arrays and constant ranges, and `while`, unrolled up to 64 times.
+- `for` over arrays and constant ranges, and `while`, unrolled up to 64 times, or fewer when the conditions show that it ends sooner.
 - `break`, `continue`, loop `else`.
+- Calls that change state inside a condition: `if (pop()) |v|`, `while (pop()) |v|`, `if (!tryLock()) return;`, `switch (try next())`, and on either side of `and` and `or`.
 
 ## Expressions
 

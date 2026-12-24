@@ -38,9 +38,60 @@ const Sym = struct {
     ty: Type,
     int: ?i128 = null,
     boolean: ?bool = null,
+    /// Bounds of an integer, when they are tighter than its type's.
+    bounds: ?Bounds = null,
     /// For a value made by `[old EXCEPT !sel = val]`: that update, so a
     /// later read of another field skips it instead of repeating `expr`.
     hist: ?*const Update = null,
+};
+
+const Bounds = struct { lo: i128, hi: i128 };
+
+fn boundsOf(s: Sym) ?Bounds {
+    if (s.int) |v| return .{ .lo = v, .hi = v };
+    if (s.bounds) |b| return b;
+    if (s.ty != .int) return null;
+    const r = model.typeRange(s.ty.int);
+    return .{ .lo = r.lo, .hi = r.hi };
+}
+
+/// What a comparison of values with these bounds always gives, if it does.
+fn alwaysCompares(tag: Ast.Node.Tag, x: Bounds, y: Bounds) ?bool {
+    // Contradicting conditions: this path is never taken.
+    if (x.lo > x.hi or y.lo > y.hi) return null;
+    const less = x.hi < y.lo;
+    const greater = x.lo > y.hi;
+    const equal = x.lo == x.hi and y.lo == y.hi and x.lo == y.lo;
+    return switch (tag) {
+        .equal_equal => if (equal) true else if (less or greater) false else null,
+        .bang_equal => if (equal) false else if (less or greater) true else null,
+        .less_than => if (less) true else if (x.lo >= y.hi) false else null,
+        .greater_than => if (greater) true else if (x.hi <= y.lo) false else null,
+        .less_or_equal => if (x.hi <= y.lo) true else if (greater) false else null,
+        .greater_or_equal => if (x.lo >= y.hi) true else if (less) false else null,
+        else => null,
+    };
+}
+
+/// `(e + 3)` and `(e - 3)` as `e` and 3 or -3, so counting in a loop stays
+/// short: `((n - 1) - 1)` is written `(n - 2)`.
+const Offset = struct {
+    base: []const u8,
+    add: i128,
+
+    fn of(e: []const u8) Offset {
+        const whole: Offset = .{ .base = e, .add = 0 };
+        if (e.len < 7 or e[0] != '(' or e[e.len - 1] != ')') return whole;
+        const inner = e[1 .. e.len - 1];
+        const sp = std.mem.lastIndexOfScalar(u8, inner, ' ') orelse return whole;
+        if (sp < 3 or inner[sp - 2] != ' ') return whole;
+        const n = std.fmt.parseInt(i128, inner[sp + 1 ..], 10) catch return whole;
+        return switch (inner[sp - 1]) {
+            '+' => .{ .base = inner[0 .. sp - 2], .add = n },
+            '-' => .{ .base = inner[0 .. sp - 2], .add = -n },
+            else => whole,
+        };
+    }
 };
 
 const Update = struct {
@@ -54,9 +105,12 @@ const Update = struct {
 fn disjoint(a: []const u8, b: []const u8) bool {
     if (a[0] == '.' and b[0] == '.') return !std.mem.eql(u8, a, b);
     if (a[0] == '[' and b[0] == '[') {
-        const x = std.fmt.parseInt(i128, a[1 .. a.len - 1], 10) catch return false;
-        const y = std.fmt.parseInt(i128, b[1 .. b.len - 1], 10) catch return false;
-        return x != y;
+        const x = std.fmt.parseInt(i128, a[1 .. a.len - 1], 10) catch null;
+        const y = std.fmt.parseInt(i128, b[1 .. b.len - 1], 10) catch null;
+        if (x != null and y != null) return x.? != y.?;
+        const m = Offset.of(a[1 .. a.len - 1]);
+        const n = Offset.of(b[1 .. b.len - 1]);
+        return std.mem.eql(u8, m.base, n.base) and m.add != n.add;
     }
     return false;
 }
@@ -102,6 +156,80 @@ const Path = struct {
 };
 
 const Paths = std.ArrayList(Path);
+
+/// The bounds of `s` on path `p`, given the conditions the path already
+/// passed: after `n > 0`, `n == 0` can't hold. This ends loops such as
+/// `while (pop()) |v|` where the code does.
+fn learned(p: *const Path, s: Sym) ?Bounds {
+    var b = boundsOf(s) orelse return null;
+    if (s.int != null) return b;
+    const of = Offset.of(s.expr);
+    // Twice, since `n != 0` only helps once `n >= 0` is known.
+    for (0..2) |_| for (p.conds.items) |c| {
+        if (std.mem.startsWith(u8, c, "Assert(")) {
+            const end = std.mem.lastIndexOf(u8, c, ", \"") orelse continue;
+            // Its clauses, split at ` /\ ` outside parentheses.
+            const all = c["Assert(".len..end];
+            var depth: usize = 0;
+            var from: usize = 0;
+            for (all, 0..) |ch, i| switch (ch) {
+                '(', '[', '{' => depth += 1,
+                ')', ']', '}' => depth -|= 1,
+                ' ' => if (depth == 0 and std.mem.startsWith(u8, all[i..], " /\\ ")) {
+                    learn(&b, of, all[from..i], false);
+                    from = i + 4;
+                },
+                else => {},
+            };
+            learn(&b, of, all[from..], false);
+        } else if (std.mem.startsWith(u8, c, "~((") and std.mem.endsWith(u8, c, "))")) {
+            learn(&b, of, c[3 .. c.len - 2], true);
+        } else if (std.mem.startsWith(u8, c, "(") and std.mem.endsWith(u8, c, ")")) {
+            learn(&b, of, c[1 .. c.len - 1], false);
+        }
+    };
+    return b;
+}
+
+/// Tightens `b`, the bounds of `of`, by the condition `e op n` or `n <= e`,
+/// or its negation. Any other condition teaches nothing.
+fn learn(b: *Bounds, of: Offset, cond: []const u8, negated: bool) void {
+    var e: []const u8 = undefined;
+    var n: i128 = undefined;
+    var op: []const u8 = undefined;
+    if (std.mem.indexOf(u8, cond, " <= ")) |at| if (std.fmt.parseInt(i128, cond[0..at], 10)) |v| {
+        n = v;
+        e = cond[at + 4 ..];
+        op = ">=";
+    } else |_| {
+        n = std.math.minInt(i128);
+    } else n = std.math.minInt(i128);
+    if (n == std.math.minInt(i128)) {
+        const sp = std.mem.lastIndexOfScalar(u8, cond, ' ') orelse return;
+        n = std.fmt.parseInt(i128, cond[sp + 1 ..], 10) catch return;
+        const from = std.mem.lastIndexOfScalar(u8, cond[0..sp], ' ') orelse return;
+        op = cond[from + 1 .. sp];
+        e = cond[0..from];
+    }
+    const x = Offset.of(e);
+    if (!std.mem.eql(u8, x.base, of.base)) return;
+    // The same condition on `of`: both are the base plus a number.
+    const v = n - x.add + of.add;
+    const ops = [_]struct { []const u8, []const u8 }{ .{ "=", "#" }, .{ "#", "=" }, .{ "<", ">=" }, .{ ">=", "<" }, .{ ">", "<=" }, .{ "<=", ">" } };
+    for (ops) |o| if (std.mem.eql(u8, op, o[0])) {
+        const real = if (negated) o[1] else o[0];
+        if (std.mem.eql(u8, real, "=")) b.* = .{ .lo = @max(b.lo, v), .hi = @min(b.hi, v) };
+        if (std.mem.eql(u8, real, "#")) {
+            if (b.lo == v) b.lo += 1;
+            if (b.hi == v) b.hi -= 1;
+        }
+        if (std.mem.eql(u8, real, "<")) b.hi = @min(b.hi, v - 1);
+        if (std.mem.eql(u8, real, ">=")) b.lo = @max(b.lo, v);
+        if (std.mem.eql(u8, real, ">")) b.lo = @max(b.lo, v + 1);
+        if (std.mem.eql(u8, real, "<=")) b.hi = @min(b.hi, v);
+        return;
+    };
+}
 const Checks = std.ArrayList([]const u8);
 
 const max_inline_depth = 24;
@@ -132,6 +260,7 @@ pub const Translator = struct {
     file: []const u8,
     diag: *Diagnostic,
     uses_null: bool = false,
+    known: ?Known = null,
     depth: u32 = 0,
     next_frame: u32 = 1,
     ret_types: std.ArrayList(Type) = .empty,
@@ -274,7 +403,7 @@ pub const Translator = struct {
 
     /// The condition of `if (opt) |x|`.
     fn notNull(self: *Translator, opt: Sym, node: Node) !Sym {
-        if (opt.ty != .optional) return self.fail(node, "`if (x) |v|` needs an optional", .{});
+        if (opt.ty != .optional) return self.fail(node, "a capture or `orelse` needs an optional", .{});
         self.uses_null = true;
         if (std.mem.eql(u8, opt.expr, "NULL")) return self.boolSym(false);
         return .{ .expr = try self.print("({s} # NULL)", .{opt.expr}), .ty = .bool };
@@ -288,6 +417,13 @@ pub const Translator = struct {
             if (v < r.lo or v > r.hi) try checks.append(self.a, try self.assertText("FALSE", msg, node));
             return .{ .expr = s.expr, .ty = ty, .int = v };
         }
+        // What is left of the bounds once the check has passed.
+        const known_bounds = s.bounds orelse if (s.ty == .int) boundsOf(s).? else null;
+        const after: ?Bounds = if (known_bounds) |b| .{ .lo = @max(b.lo, r.lo), .hi = @min(b.hi, r.hi) } else null;
+        if (after) |b| if (b.lo > b.hi) {
+            try checks.append(self.a, try self.assertText("FALSE", msg, node));
+            return .{ .expr = s.expr, .ty = ty };
+        };
         var parts: std.ArrayList([]const u8) = .empty;
         if (r.lo >= tlc_int_min) try parts.append(self.a, try self.print("{s} <= {s}", .{ try self.intLit(r.lo), s.expr }));
         if (r.hi <= tlc_int_max) try parts.append(self.a, try self.print("{s} <= {s}", .{ s.expr, try self.intLit(r.hi) }));
@@ -295,7 +431,7 @@ pub const Translator = struct {
             const cond = try std.mem.join(self.a, " /\\ ", parts.items);
             try checks.append(self.a, try self.assertText(cond, msg, node));
         }
-        return .{ .expr = s.expr, .ty = ty };
+        return .{ .expr = s.expr, .ty = ty, .bounds = after };
     }
 
     // -- lookup -------------------------------------------------------------------
@@ -370,9 +506,13 @@ pub const Translator = struct {
         return self.select(whole, "[2]", f.ty);
     }
 
+    /// A part of the expression being translated that already has a value.
+    const Known = struct { node: Node, val: Sym };
+
     // -- expressions ----------------------------------------------------------------
 
     fn expr(self: *Translator, p: *Path, node: Node, want: ?Type, checks: *Checks) Error!Sym {
+        if (self.known) |k| if (k.node == node) return self.coerce(k.val, want);
         return self.coerce(try self.exprAs(p, node, want, checks), want);
     }
 
@@ -475,7 +615,7 @@ pub const Translator = struct {
                 var inner: Checks = .empty;
                 const r = try self.expr(p, rhs_node, l.ty.optional.*, &inner);
                 for (inner.items) |c| try checks.append(self.a, try self.print("(IF {s} # NULL THEN TRUE ELSE {s})", .{ l.expr, c }));
-                return .{ .expr = try self.print("(IF {s} = NULL THEN {s} ELSE {s})", .{ l.expr, r.expr, l.expr }), .ty = l.ty.optional.* };
+                return .{ .expr = try self.print("(IF {s} = NULL THEN {s} ELSE {s})", .{ l.expr, r.expr, l.expr }), .ty = if (r.ty == .optional) r.ty else l.ty.optional.* };
             },
             .if_simple, .@"if" => {
                 const fi = t.fullIf(node).?;
@@ -500,7 +640,7 @@ pub const Translator = struct {
                 }
                 for (c1.items) |ck| try checks.append(self.a, try self.print("(IF {s} THEN {s} ELSE TRUE)", .{ c.expr, ck }));
                 for (c2.items) |ck| try checks.append(self.a, try self.print("(IF {s} THEN TRUE ELSE {s})", .{ c.expr, ck }));
-                return .{ .expr = try self.print("(IF {s} THEN {s} ELSE {s})", .{ c.expr, x.expr, y.expr }), .ty = if (x.ty == .comptime_int or x.ty == .unknown) y.ty else x.ty };
+                return .{ .expr = try self.print("(IF {s} THEN {s} ELSE {s})", .{ c.expr, x.expr, y.expr }), .ty = if (x.ty == .comptime_int or x.ty == .unknown or y.ty == .optional) y.ty else x.ty };
             },
             .@"switch", .switch_comma => return self.switchExpr(p, node, want, checks),
             .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => return self.builtin(p, node, want, checks),
@@ -767,6 +907,9 @@ pub const Translator = struct {
                 else => unreachable,
             });
         }
+        if (l.ty.isInt() and r.ty.isInt()) if (learned(p, l)) |x| if (learned(p, r)) |y| {
+            if (alwaysCompares(t.nodeTag(node), x, y)) |b| return self.boolSym(b);
+        };
         if (l.boolean != null and r.boolean != null) {
             const eq = l.boolean.? == r.boolean.?;
             if (t.nodeTag(node) == .equal_equal) return self.boolSym(eq);
@@ -828,7 +971,19 @@ pub const Translator = struct {
             .mod => "%",
             else => unreachable,
         };
-        const s: Sym = .{ .expr = try self.print("({s} {s} {s})", .{ l.expr, op, r.expr }), .ty = ty };
+        var s: Sym = .{ .expr = undefined, .ty = ty };
+        if (r.int != null and (tag == .add or tag == .sub)) {
+            const from = Offset.of(l.expr);
+            const n = from.add + if (tag == .add) r.int.? else -r.int.?;
+            s.expr = if (n == 0) from.base else try self.print("({s} {s} {d})", .{ from.base, if (n < 0) "-" else "+", @abs(n) });
+        } else s.expr = try self.print("({s} {s} {s})", .{ l.expr, op, r.expr });
+        // Without bounds here, the result could be taken to fit its type.
+        s.bounds = .{ .lo = std.math.minInt(i128), .hi = std.math.maxInt(i128) };
+        if (boundsOf(l)) |x| if (boundsOf(r)) |y| switch (tag) {
+            .add => s.bounds = .{ .lo = x.lo +| y.lo, .hi = x.hi +| y.hi },
+            .sub => s.bounds = .{ .lo = x.lo -| y.hi, .hi = x.hi -| y.lo },
+            else => {},
+        };
         return switch (tag) {
             .add_wrap, .sub_wrap, .mul_wrap => self.wrap(s, ty) catch self.fail(node, "wrapping arithmetic on types wider than 31 bits is not translated", .{}),
             .add_sat, .sub_sat, .mul_sat => self.saturate(s, ty),
@@ -961,7 +1116,7 @@ pub const Translator = struct {
                 try p.locals.append(self.a, .{ .name = t.tokenSlice(pt), .val = try self.captured(whole, case.ast.values, case_node), .mutable = false });
             }
             const v = try self.expr(p, case.ast.target_expr, want, &inner);
-            if (ty == .unknown or ty == .comptime_int) ty = v.ty;
+            if (ty == .unknown or ty == .comptime_int or v.ty == .optional) ty = v.ty;
             if (case.ast.values.len == 0) {
                 other_checks = inner;
                 other = v.expr;
@@ -1319,47 +1474,16 @@ pub const Translator = struct {
             },
             .if_simple, .@"if" => {
                 const fi = t.fullIf(node).?;
-                var checks: Checks = .empty;
-                var cond: Sym = undefined;
-                var capture: ?Binding = null;
-                if (fi.payload_token) |pt| {
-                    if (fi.error_token != null) return self.fail(node, "`if` on an error union is not translated", .{});
-                    const opt = try self.expr(&p, fi.ast.cond_expr, null, &checks);
-                    cond = try self.notNull(opt, node);
-                    const by_ptr = t.tokenTag(pt) == .asterisk;
-                    const ty = opt.ty.optional.*;
-                    capture = .{ .name = t.tokenSlice(if (by_ptr) pt + 1 else pt), .val = .{ .expr = opt.expr, .ty = ty, .hist = opt.hist }, .mutable = false };
-                    if (by_ptr) {
-                        var c1: Checks = .empty;
-                        const pl = try self.place(&p, fi.ast.cond_expr, &c1);
-                        capture.?.alias = .{ .root = pl.root, .is_state = pl.is_state, .sel = pl.sel, .ty = ty };
+                if (fi.payload_token != null and fi.error_token != null) return self.fail(node, "`if` on an error union is not translated", .{});
+                const want: ?Type = if (fi.payload_token == null) .bool else null;
+                var conds: std.ArrayList(Valued) = .empty;
+                try self.splitValue(p, fi.ast.cond_expr, want, &conds);
+                for (conds.items) |c| {
+                    if (c.path.status != .running) {
+                        try out.append(self.a, c.path);
+                        continue;
                     }
-                } else {
-                    cond = try self.expr(&p, fi.ast.cond_expr, .bool, &checks);
-                }
-                try self.addChecks(&p, checks);
-                const then_ok = cond.boolean orelse true;
-                const else_ok = !(cond.boolean orelse false);
-                if (then_ok) {
-                    var q = if (else_ok) try p.clone(self.a) else p;
-                    if (cond.boolean == null) try q.conds.append(self.a, cond.expr);
-                    const saved = q.locals.items.len;
-                    if (capture) |c| try q.locals.append(self.a, c);
-                    const r = try self.block(try self.single(q), fi.ast.then_expr);
-                    for (r.items) |*x| x.locals.shrinkRetainingCapacity(@min(saved, x.locals.items.len));
-                    try out.appendSlice(self.a, r.items);
-                }
-                if (else_ok) {
-                    var q = p;
-                    if (cond.boolean == null) try q.conds.append(self.a, try self.print("~({s})", .{cond.expr}));
-                    if (fi.ast.else_expr.unwrap()) |e| {
-                        const saved = q.locals.items.len;
-                        const r = try self.block(try self.single(q), e);
-                        for (r.items) |*x| x.locals.shrinkRetainingCapacity(@min(saved, x.locals.items.len));
-                        try out.appendSlice(self.a, r.items);
-                    } else {
-                        try out.append(self.a, q);
-                    }
+                    try self.ifBranches(c.path, c.val, fi, node, out);
                 }
             },
             .@"switch", .switch_comma => try self.switchStmt(p, node, out),
@@ -1430,15 +1554,16 @@ pub const Translator = struct {
             },
             .call_one, .call_one_comma, .call, .call_comma => {
                 if (self.isStdCall(node, "std.debug.assert")) |args| {
-                    var checks: Checks = .empty;
-                    const c = try self.expr(&p, args[0], .bool, &checks);
-                    try self.addChecks(&p, checks);
-                    if (c.boolean) |b| {
-                        if (!b) try p.conds.append(self.a, try self.assertText("FALSE", "reached unreachable code (assertion failed)", node));
-                    } else {
-                        try p.conds.append(self.a, try self.assertText(c.expr, "reached unreachable code (assertion failed)", node));
+                    var results: std.ArrayList(Valued) = .empty;
+                    try self.splitValue(p, args[0], .bool, &results);
+                    for (results.items) |*r| {
+                        const ok = r.val.boolean orelse false;
+                        if (r.path.status == .running and !ok) {
+                            const text = if (r.val.boolean != null) "FALSE" else r.val.expr;
+                            try r.path.conds.append(self.a, try self.assertText(text, "reached unreachable code (assertion failed)", node));
+                        }
+                        try out.append(self.a, r.path);
                     }
-                    try out.append(self.a, p);
                     return;
                 }
                 const target = self.callTarget(&p, node) orelse return self.fail(node, "tla-zig can only translate calls to functions in this file", .{});
@@ -1464,6 +1589,145 @@ pub const Translator = struct {
             },
             else => return self.fail(node, "tla-zig can't translate the statement `{s}` yet; check this file with --engine native", .{t.getNodeSource(node)}),
         }
+    }
+
+    /// Both branches of `if` on path `p`, where the condition is `value`.
+    fn ifBranches(self: *Translator, p_in: Path, value: Sym, fi: Ast.full.If, node: Node, out: *Paths) Error!void {
+        var p = p_in;
+        const cond = if (fi.payload_token != null) try self.notNull(value, node) else value;
+        const capture: ?Binding = if (fi.payload_token) |pt| try self.optionalCapture(&p, value, pt, fi.ast.cond_expr) else null;
+        const saved = p.locals.items.len;
+        if (cond.boolean orelse true) {
+            var q = if (cond.boolean == null) try p.clone(self.a) else p;
+            if (cond.boolean == null) try q.conds.append(self.a, cond.expr);
+            if (capture) |c| try q.locals.append(self.a, c);
+            const r = try self.block(try self.single(q), fi.ast.then_expr);
+            try self.leaveScope(r, saved, out);
+        }
+        if (!(cond.boolean orelse false)) {
+            if (cond.boolean == null) try p.conds.append(self.a, try self.print("~({s})", .{cond.expr}));
+            const e = fi.ast.else_expr.unwrap() orelse return out.append(self.a, p);
+            const r = try self.block(try self.single(p), e);
+            try self.leaveScope(r, saved, out);
+        }
+    }
+
+    fn leaveScope(self: *Translator, paths: Paths, saved: usize, out: *Paths) !void {
+        for (paths.items) |*x| x.locals.shrinkRetainingCapacity(@min(saved, x.locals.items.len));
+        try out.appendSlice(self.a, paths.items);
+    }
+
+    /// `|v|` or `|*v|` on the optional `opt`, the value of `node`.
+    fn optionalCapture(self: *Translator, p: *Path, opt: Sym, pt: Ast.TokenIndex, node: Node) Error!Binding {
+        const t = self.t;
+        if (opt.ty != .optional) return self.fail(node, "a capture needs an optional", .{});
+        const by_ptr = t.tokenTag(pt) == .asterisk;
+        const ty = opt.ty.optional.*;
+        var b: Binding = .{ .name = t.tokenSlice(if (by_ptr) pt + 1 else pt), .val = .{ .expr = opt.expr, .ty = ty, .hist = opt.hist }, .mutable = false };
+        if (by_ptr) {
+            var checks: Checks = .empty;
+            const pl = try self.place(p, node, &checks);
+            b.alias = .{ .root = pl.root, .is_state = pl.is_state, .sel = pl.sel, .ty = ty };
+        }
+        return b;
+    }
+
+    /// Whether `node` calls a function that may change state, or uses `try`.
+    fn hasEffect(self: *Translator, node: Node) bool {
+        const t = self.t;
+        var i = t.firstToken(node);
+        while (i <= t.lastToken(node)) : (i += 1) switch (t.tokenTag(i)) {
+            .keyword_try => return true,
+            .identifier => if (t.tokenTag(i + 1) == .l_paren) {
+                for (self.m.fns, 0..) |f, fi| {
+                    if (std.mem.eql(u8, f.name, t.tokenSlice(i)) and (f.self_ptr or self.changesState(fi))) return true;
+                }
+            },
+            else => {},
+        };
+        return false;
+    }
+
+    /// The value of `node`, which may call functions that change state: a
+    /// call becomes one path per way through it, in the order Zig runs them.
+    fn splitValue(self: *Translator, p_in: Path, node: Node, want: ?Type, out: *std.ArrayList(Valued)) Error!void {
+        const t = self.t;
+        var p = p_in;
+        {
+            const saved = self.diag.*;
+            var q = try p.clone(self.a);
+            var checks: Checks = .empty;
+            if (self.expr(&q, node, want, &checks)) |v| {
+                try self.addChecks(&q, checks);
+                return out.append(self.a, .{ .path = q, .val = v });
+            } else |err| if (err != error.Unsupported or !self.hasEffect(node)) return err;
+            self.diag.* = saved;
+        }
+        switch (t.nodeTag(node)) {
+            .grouped_expression => return self.splitValue(p, t.nodeData(node).node_and_token[0], want, out),
+            .@"try" => return self.valueOf(p, node, want, out),
+            .call_one, .call_one_comma, .call, .call_comma => if (self.callTarget(&p, node)) |target| {
+                const from = out.items.len;
+                try self.callStmt(p, node, target, out);
+                for (out.items[from..]) |*v| if (v.path.status == .running) {
+                    v.val = try self.coerce(v.val, want);
+                };
+                return;
+            },
+            // The right side runs only when the left side lets it.
+            .bool_and, .bool_or => {
+                const lhs_node, const rhs_node = t.nodeData(node).node_and_node;
+                const is_and = t.nodeTag(node) == .bool_and;
+                var left: std.ArrayList(Valued) = .empty;
+                try self.splitValue(p, lhs_node, .bool, &left);
+                for (left.items) |*l| {
+                    if (l.path.status != .running) {
+                        try out.append(self.a, l.*);
+                        continue;
+                    }
+                    if (l.val.boolean) |b| {
+                        if (b == is_and) try self.splitValue(l.path, rhs_node, .bool, out) else try out.append(self.a, l.*);
+                        continue;
+                    }
+                    var stop = try l.path.clone(self.a);
+                    const no = try self.print("~({s})", .{l.val.expr});
+                    try stop.conds.append(self.a, if (is_and) no else l.val.expr);
+                    try out.append(self.a, .{ .path = stop, .val = self.boolSym(!is_and) });
+                    try l.path.conds.append(self.a, if (is_and) l.val.expr else no);
+                    try self.splitValue(l.path, rhs_node, .bool, out);
+                }
+                return;
+            },
+            else => {},
+        }
+        // The first operand runs first; the rest reads the state it leaves.
+        const first: ?Node = switch (t.nodeTag(node)) {
+            .bool_not => t.nodeData(node).node,
+            .unwrap_optional, .field_access => t.nodeData(node).node_and_token[0],
+            .@"orelse", .equal_equal, .bang_equal, .less_than, .greater_than, .less_or_equal, .greater_or_equal, .add, .sub, .mul => t.nodeData(node).node_and_node[0],
+            else => null,
+        };
+        if (first) |f| if (self.hasEffect(f)) {
+            var firsts: std.ArrayList(Valued) = .empty;
+            try self.splitValue(p, f, null, &firsts);
+            for (firsts.items) |*x| {
+                if (x.path.status != .running) {
+                    try out.append(self.a, x.*);
+                    continue;
+                }
+                const outer = self.known;
+                self.known = .{ .node = f, .val = x.val };
+                defer self.known = outer;
+                var checks: Checks = .empty;
+                const v = try self.expr(&x.path, node, want, &checks);
+                try self.addChecks(&x.path, checks);
+                try out.append(self.a, .{ .path = x.path, .val = v });
+            }
+            return;
+        };
+        var checks: Checks = .empty;
+        _ = try self.expr(&p, node, want, &checks); // fails, and says why
+        return error.Unsupported;
     }
 
     fn currentRet(self: *Translator) ?Type {
@@ -1507,24 +1771,27 @@ pub const Translator = struct {
                 else => false,
             };
             if (leaves) {
-                var checks: Checks = .empty;
-                const opt = try self.expr(&p, lhs_node, null, &checks);
-                if (opt.ty != .optional) return self.fail(node, "`orelse` needs an optional", .{});
-                self.uses_null = true;
-                try self.addChecks(&p, checks);
-                var none = try p.clone(self.a);
-                try none.conds.append(self.a, try self.print("{s} = NULL", .{opt.expr}));
-                const after = try self.stmt(try self.single(none), rhs_node);
-                for (after.items) |q| try out.append(self.a, .{ .path = q, .val = .{ .expr = "<none>", .ty = .unknown } });
-                try p.conds.append(self.a, try self.print("{s} # NULL", .{opt.expr}));
-                try out.append(self.a, .{ .path = p, .val = .{ .expr = opt.expr, .ty = opt.ty.optional.*, .hist = opt.hist } });
+                var opts: std.ArrayList(Valued) = .empty;
+                try self.splitValue(p, lhs_node, null, &opts);
+                for (opts.items) |*o| {
+                    if (o.path.status != .running) {
+                        try out.append(self.a, o.*);
+                        continue;
+                    }
+                    const opt = o.val;
+                    const some = try self.notNull(opt, node);
+                    var none = try o.path.clone(self.a);
+                    if (some.boolean == null) try none.conds.append(self.a, try self.print("{s} = NULL", .{opt.expr}));
+                    const after = try self.stmt(try self.single(none), rhs_node);
+                    for (after.items) |q| try out.append(self.a, .{ .path = q, .val = .{ .expr = "<none>", .ty = .unknown } });
+                    if (some.boolean != null) continue;
+                    try o.path.conds.append(self.a, try self.print("{s} # NULL", .{opt.expr}));
+                    try out.append(self.a, .{ .path = o.path, .val = .{ .expr = opt.expr, .ty = opt.ty.optional.*, .hist = opt.hist } });
+                }
                 return;
             }
         }
-        var checks: Checks = .empty;
-        const v = try self.expr(&p, node, want, &checks);
-        try self.addChecks(&p, checks);
-        try out.append(self.a, .{ .path = p, .val = v });
+        try self.splitValue(p, node, want, out);
     }
 
     fn changesState(self: *Translator, fi: usize) bool {
@@ -1746,8 +2013,6 @@ pub const Translator = struct {
             }
             return;
         }
-        var c2: Checks = .empty;
-        const rhs = try self.expr(&p, rhs_node, pl.ty, &c2);
         const op: Ast.Node.Tag = switch (tag) {
             .assign_add => .add,
             .assign_sub => .sub,
@@ -1764,20 +2029,34 @@ pub const Translator = struct {
         };
         var cur = pl.current;
         cur.ty = pl.ty;
-        const v = try self.arithOp(op, cur, rhs, node, &c2);
-        try self.addChecks(&p, c2);
-        try self.store(&p, pl, v);
-        try out.append(self.a, p);
+        // Zig reads the left side first, so `cur` is from before a call.
+        var results: std.ArrayList(Valued) = .empty;
+        try self.splitValue(p, rhs_node, pl.ty, &results);
+        for (results.items) |*r| {
+            if (r.path.status == .running) {
+                var c2: Checks = .empty;
+                const v = try self.arithOp(op, cur, r.val, node, &c2);
+                try self.addChecks(&r.path, c2);
+                try self.store(&r.path, pl, v);
+            }
+            try out.append(self.a, r.path);
+        }
     }
 
     fn switchStmt(self: *Translator, p_in: Path, node: Node, out: *Paths) Error!void {
         const t = self.t;
-        var p = p_in;
         const sw = t.fullSwitch(node).?;
-        var checks: Checks = .empty;
-        const whole = try self.expr(&p, sw.ast.condition, null, &checks);
+        var results: std.ArrayList(Valued) = .empty;
+        try self.splitValue(p_in, sw.ast.condition, null, &results);
+        for (results.items) |r| {
+            if (r.path.status == .running) try self.switchProngs(r.path, r.val, sw, out) else try out.append(self.a, r.path);
+        }
+    }
+
+    fn switchProngs(self: *Translator, p_in: Path, whole: Sym, sw: Ast.full.Switch, out: *Paths) Error!void {
+        const t = self.t;
+        var p = p_in;
         const subject = if (self.unionTag(whole.ty) != null) try self.tagOf(whole) else whole;
-        try self.addChecks(&p, checks);
         const saved = p.locals.items.len;
         var taken: std.ArrayList([]const u8) = .empty;
         var else_case: ?Node = null;
@@ -1918,26 +2197,36 @@ pub const Translator = struct {
     fn whileLoop(self: *Translator, p: Path, node: Node, out: *Paths) Error!void {
         const t = self.t;
         const wl = t.fullWhile(node).?;
-        if (wl.payload_token != null) return self.fail(node, "`while` with a capture is not translated", .{});
+        if (wl.payload_token != null and wl.error_token != null) return self.fail(node, "`while` on an error union is not translated", .{});
+        const want: ?Type = if (wl.payload_token == null) .bool else null;
+        const saved = p.locals.items.len;
+        const from = out.items.len;
         // Paths that leave because the condition is false run the `else`.
         var exits: Paths = .empty;
         var cur = try self.single(p);
         var iterations: usize = 0;
         while (cur.items.len > 0) : (iterations += 1) {
             var entering: Paths = .empty;
-            for (cur.items) |*q| {
-                var checks: Checks = .empty;
-                const c = try self.expr(q, wl.ast.cond_expr, .bool, &checks);
-                try self.addChecks(q, checks);
-                if (c.boolean) |b| {
-                    if (b) try entering.append(self.a, q.*) else try exits.append(self.a, q.*);
-                    continue;
+            for (cur.items) |q| {
+                var conds: std.ArrayList(Valued) = .empty;
+                try self.splitValue(q, wl.ast.cond_expr, want, &conds);
+                for (conds.items) |*x| {
+                    if (x.path.status != .running) {
+                        try out.append(self.a, x.path);
+                        continue;
+                    }
+                    const c = if (wl.payload_token != null) try self.notNull(x.val, node) else x.val;
+                    if (c.boolean orelse true) {
+                        var stay = if (c.boolean == null) try x.path.clone(self.a) else x.path;
+                        if (c.boolean == null) try stay.conds.append(self.a, c.expr);
+                        if (wl.payload_token) |pt| try stay.locals.append(self.a, try self.optionalCapture(&stay, x.val, pt, wl.ast.cond_expr));
+                        try entering.append(self.a, stay);
+                    }
+                    if (!(c.boolean orelse false)) {
+                        if (c.boolean == null) try x.path.conds.append(self.a, try self.print("~({s})", .{c.expr}));
+                        try exits.append(self.a, x.path);
+                    }
                 }
-                var stay = try q.clone(self.a);
-                try stay.conds.append(self.a, c.expr);
-                try entering.append(self.a, stay);
-                try q.conds.append(self.a, try self.print("~({s})", .{c.expr}));
-                try exits.append(self.a, q.*);
             }
             if (entering.items.len == 0) break;
             if (iterations >= max_loop_unroll) {
@@ -1950,7 +2239,9 @@ pub const Translator = struct {
             }
             cur = try self.loopBody(entering, wl.ast.then_expr, out);
             if (wl.ast.cont_expr.unwrap()) |ce| cur = try self.stmt(cur, ce);
+            for (cur.items) |*q| q.locals.shrinkRetainingCapacity(saved);
         }
+        for (out.items[from..]) |*q| q.locals.shrinkRetainingCapacity(@min(saved, q.locals.items.len));
         if (wl.ast.else_expr.unwrap()) |e| exits = try self.block(exits, e);
         try out.appendSlice(self.a, exits.items);
     }
@@ -2091,12 +2382,14 @@ pub const Translator = struct {
         var maybe_rules: std.ArrayList(usize) = .empty;
         for (m.actions) |fi| {
             const f = m.fns[fi];
+            errdefer if (self.diag.line == 0) {
+                self.diag.line = m.line(f.node);
+            };
             var args: std.ArrayList(Sym) = .empty;
             for (f.params) |param| try args.append(self.a, .{ .expr = try self.name(param.name), .ty = param.ty });
             const start: Path = .{ .state = try self.initialState() };
             const results = self.runFunction(&start, fi, args.items, f.node) catch |err| {
                 // Such a function may be a helper that happens to be `pub`.
-                if (err == error.Unsupported and self.diag.line == 0) self.diag.line = m.line(f.node);
                 if (err == error.Unsupported and f.ret != .void)
                     self.diag.message = try self.print("{s}; if `{s}` is not an action, remove its `pub` or list it in tla_config.ignore", .{ self.diag.message, f.name });
                 return err;
