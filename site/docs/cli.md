@@ -46,7 +46,7 @@ A pass means little if the interesting code never ran, so tla-zig says when it d
 | --- | --- |
 | 0 | no error found |
 | 1 | a rule broke, the code panicked or never returned, a temporal property failed, or `--deadlock` found a deadlock |
-| 2 | the search did not finish |
+| 2 | the search did not finish, or the code runs deeper than its TLA+ translation |
 | 3 | the model could not be checked (for example, a rule changes the state), or the two engines disagree |
 
 ## `--explain`

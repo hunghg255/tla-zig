@@ -44,7 +44,7 @@ Kết quả đạt không có nhiều ý nghĩa nếu phần code quan trọng c
 | --- | --- |
 | 0 | không tìm thấy lỗi |
 | 1 | một rule vỡ, code panic hoặc không bao giờ trả về, một thuộc tính temporal thất bại, hoặc `--deadlock` tìm thấy deadlock |
-| 2 | việc tìm kiếm chưa hoàn tất |
+| 2 | việc tìm kiếm chưa hoàn tất, hoặc code chạy sâu hơn bản dịch TLA+ |
 | 3 | không kiểm tra được model (ví dụ một rule làm thay đổi trạng thái), hoặc hai engine không khớp |
 
 ## `--explain`

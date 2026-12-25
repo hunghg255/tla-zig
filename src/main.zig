@@ -74,6 +74,8 @@ const Summary = struct {
     name: []const u8 = "",
     distinct: ?usize = null,
     trace: ?usize = null,
+    /// The code runs deeper than its TLA+ translation: no answer.
+    limited: bool = false,
 };
 
 const Ctx = struct {
@@ -588,6 +590,7 @@ fn runTlc(ctx: Ctx, opts: Options, o: translate.Output, abs_path: []const u8, st
         if (std.mem.startsWith(u8, line, "Error: Deadlock reached")) s.verdict = "deadlock";
         if (std.mem.startsWith(u8, line, "Error: Temporal properties were violated")) s.verdict = "property";
         if (std.mem.indexOf(u8, line, "The first argument of Assert evaluated to FALSE") != null) s.verdict = "panic";
+        if (std.mem.startsWith(u8, line, "\"tla-zig: this ") and std.mem.indexOf(u8, line, "check with --engine native") != null) s.limited = true;
         if (std.mem.indexOf(u8, line, " distinct states found")) |pos| {
             var start = std.mem.lastIndexOfScalar(u8, line[0..pos], ' ') orelse 0;
             if (line[start] == ' ') start += 1;
@@ -630,7 +633,7 @@ fn runTlc(ctx: Ctx, opts: Options, o: translate.Output, abs_path: []const u8, st
     }
     if (!shown) try out.writeAll(res.stdout);
     s.trace = if (trace == 0 and initial_violation) 1 else trace;
-    const code: u8 = if (std.mem.eql(u8, s.verdict, "pass")) 0 else 1;
+    const code: u8 = if (s.limited) 2 else if (std.mem.eql(u8, s.verdict, "pass")) 0 else 1;
     return .{ .code = code, .summary = s };
 }
 
@@ -657,6 +660,10 @@ fn compare(ctx: Ctx, n: EngineResult, t: EngineResult) !u8 {
     if (std.mem.eql(u8, ns.verdict, "incomplete")) {
         try out.writeAll("\nThe native search did not finish, so the answers are not compared.\n");
         return 2;
+    }
+    if (ts.limited and !agree) {
+        try out.writeAll("\nThe code goes deeper than its TLA+ translation, so the answers are not compared. The native engine's answer holds.\n");
+        return if (n.code != 0) n.code else 2;
     }
     if (agree) {
         if (ns.distinct) |d| {

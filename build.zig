@@ -37,6 +37,8 @@ pub fn build(b: *std.Build) void {
     });
     wasm.entry = .disabled;
     wasm.rdynamic = true;
+    // Following recursion takes more than the usual 1 MiB.
+    wasm.stack_size = 32 * 1024 * 1024;
     const wasm_step = b.step("wasm", "Build the translation as WebAssembly, for the playground");
     wasm_step.dependOn(&b.addInstallArtifact(wasm, .{ .dest_dir = .{ .override = .{ .custom = "web" } } }).step);
 

@@ -30,7 +30,7 @@ TLA+ translation: not possible (model.zig:27: tla-zig can't translate `nodes[i +
 - Local ones: `const node = &nodes[i];`, `const used = items[0..len];`, then `used[i]`, `used.len`, `used[1..]`, `for (used) |*x|`.
 - They point to the place itself, as in Zig: two pointers to one variable see each other's writes, and so does code that names the variable.
 
-The translation refuses a function that writes through a pointer when it is called deep inside an expression, such as in the arguments of another call. Call it in its own statement. It also refuses pointers and slices kept in state or in a struct, compared, returned, or made to point elsewhere (`s = s[1..];`).
+The translation refuses a function that changes state or writes through a pointer when it is called in the index of the place being assigned (`xs[next()] = 1`) or in a struct or array literal. Call it in its own statement. It also refuses pointers and slices kept in state or in a struct, compared, returned, or made to point elsewhere (`s = s[1..];`).
 
 ## Control flow
 
@@ -51,10 +51,29 @@ The translation refuses a function that writes through a pointer when it is call
 
 ## Calls and errors
 
-- Calls to functions in the file, inlined, including ones that change state.
+- Calls to functions in the file, inlined, including ones that change state, also inside sums and other calls: `f(take(), take())`.
+- Functions that call themselves or each other; see [Recursion](#recursion).
 - `try`, `catch`, `catch |err|`, `if (f()) |v| ... else |err| ...`, `switch (err)`, `err == error.X`, `return error.X`, `return err`, `defer`, `errdefer`.
 - An `if`, `switch`, `catch` or `orelse` whose branches give a value or leave, as in `const v = pop() catch |err| switch (err) { error.Empty => return, else => 0 };`.
 - `std.debug.assert` (also through `const assert = std.debug.assert;`), `@panic`, `unreachable`.
+
+## Recursion
+
+A recursive function is inlined again at each call, until the values and conditions show that it ends:
+
+```zig
+fn gcd(a: u3, b: u3) u3 {
+    if (b == 0) return a;
+    return gcd(b, a % b);
+}
+
+fn height(at: ?u2) u3 {
+    const n = at orelse return 0;
+    return 1 + @max(height(tree[n].left), height(tree[n].right));
+}
+```
+
+The translation follows at most 40 calls inside each other. Where the text gets too long, as when each call makes two more, it stops earlier, at 16 down to 4. A run that goes deeper is never counted as a pass: TLC stops with "this recursion goes deeper than the TLA+ translation follows", and the exit status is 2. The native engine runs your code itself and has no such limit.
 
 ## Not translated yet
 
@@ -62,7 +81,7 @@ The translation refuses a function that writes through a pointer when it is call
 - code in other files (paste it above your model to translate it);
 - pointers and slices in state, in a struct or as a result, and an optional of an optional;
 - an error union kept in a variable (`const r = f();`, then `r catch ...`), an error as an argument, and `while ... else |err|`;
-- a labeled `switch`, recursion.
+- a labeled `switch`.
 
 ## How the translation works
 

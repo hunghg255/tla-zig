@@ -54,6 +54,9 @@ expect 0 many_paths.zig -- "4 distinct states" "No error has been found."
 expect 3 --engine tlc many_paths.zig -- "too many paths"
 expect 3 property_changes_state.zig -- "Error: Rule done changes the state."
 expect 1 endless_recursion.zig -- "Error: go() panicked: segmentation fault" "State 2: <go()>" "State 3: <go()> panics" "Where it panicked:"
+expect 0 deep_recursion.zig -- "No error has been found."
+[ -z "${TLA2TOOLS_JAR:-}" ] || expect 2 --engine tlc deep_recursion.zig -- "this recursion goes deeper than the TLA+ translation follows"
+[ -z "${TLA2TOOLS_JAR:-}" ] || expect 2 --engine both deep_recursion.zig -- "so the answers are not compared"
 END
 group <<'END'
 expect 1 --call-timeout 1 endless_loop.zig -- "Error: go() did not return after 1 s" "State 1: <Initial predicate>" "State 2: <go()>" "State 3: <go()> does not return"

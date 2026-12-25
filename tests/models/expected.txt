@@ -46,3 +46,7 @@ for_slices              0
 for_bounds              1
 pointer_params          0
 pointer_alias           1
+recursion               0
+recursion_cycle         1
+min_max_types           0
+calls_in_arguments      0

@@ -305,6 +305,11 @@ function showResult(r, ms) {
     case "panic": {
       const { text, line } = lineOf(r.message);
       if (line) markLine(line);
+      // Not the code's fault: the translation stops at some depth.
+      if (r.message.startsWith("tla-zig: this ")) {
+        verdict = verdictBlock("warn", t.limitTitle, `<p>${t.limitBody(line, esc(fileName))}</p>`);
+        break;
+      }
       const call = r.failedCall ? esc(r.failedCall) : "";
       verdict = verdictBlock("bad", t.panicTitle(call, esc(text)), `<p>${t.panicBody(line, n(steps), steps)}</p>`);
       trace = traceHtml(
