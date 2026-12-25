@@ -119,6 +119,8 @@ const Binding = struct {
     name: []const u8,
     val: Sym,
     mutable: bool,
+    /// `const x = 3;`: Zig knows its value while compiling.
+    is_comptime: bool = false,
     /// `const x = &place;`: `x` names that place.
     alias: ?Alias = null,
     /// `const s = xs[a..b];`: `s` names those elements.
@@ -179,6 +181,8 @@ const Path = struct {
     val: ?Sym = null,
     /// For `break :label` and `continue :label` under way.
     label: ?[]const u8 = null,
+    /// Its conditions contradict each other, so it is never taken.
+    impossible: bool = false,
     /// Where the locals of the function being run start in `locals`; the
     /// ones before are its callers', which only pointers reach.
     frame: usize = 0,
@@ -195,6 +199,7 @@ const Path = struct {
             .val = p.val,
             .label = p.label,
             .frame = p.frame,
+            .impossible = p.impossible,
         };
     }
 };
@@ -276,7 +281,29 @@ fn learn(b: *Bounds, of: Offset, cond: []const u8, negated: bool) void {
 }
 const Checks = std.ArrayList([]const u8);
 
-const max_inline_depth = 24;
+/// How deep to follow recursion that doesn't show where it ends, deepest
+/// first: a function that calls itself twice doubles the text each time. A
+/// call that goes deeper is reported, never left out.
+const Attempt = struct {
+    depth: u32,
+    /// Try recursion as one expression before one path for each way
+    /// through it. That is smaller for trees, larger for a chain of calls,
+    /// and can't change state.
+    fold: bool,
+};
+const attempts = [_]Attempt{
+    .{ .depth = 40, .fold = false },
+    .{ .depth = 16, .fold = false },
+    .{ .depth = 12, .fold = true },
+    .{ .depth = 8, .fold = true },
+    .{ .depth = 8, .fold = false },
+    .{ .depth = 5, .fold = true },
+    .{ .depth = 5, .fold = false },
+    .{ .depth = 4, .fold = false },
+};
+const max_memory = 1024 * 1024 * 1024;
+/// With recursion there is another way to try, so give up sooner.
+const max_memory_recursive = 160 * 1024 * 1024;
 const max_loop_unroll = 64;
 /// Branches in a loop double the paths each time round: give up before the
 /// translation takes all the memory. The native engine doesn't need it.
@@ -305,7 +332,26 @@ pub const Translator = struct {
     file: []const u8,
     diag: *Diagnostic,
     uses_null: bool = false,
-    known: ?Known = null,
+    /// Parts of the expression being translated that already have a value.
+    known: std.ArrayList(Known) = .empty,
+    /// What a call to each function may do, itself or through others.
+    effects: []Effects = &.{},
+    /// How often each function is on the stack of calls being followed.
+    active: []u32 = &.{},
+    attempt: Attempt = attempts[0],
+    /// Which attempt each function called by TLC (an action, a rule) is at,
+    /// so one that needs a lot of text doesn't limit the others.
+    choices: []const usize,
+    /// The one being translated.
+    root: ?usize = null,
+    budget: *Budget,
+    /// The text of the calls folded into expressions so far, for `LET`.
+    folded: std.ArrayList([]const u8) = .empty,
+    /// In an expression that can also be split into paths.
+    can_split: bool = false,
+    /// Set when the translation got too large, not when it met something
+    /// it can't express.
+    too_large: bool = false,
     /// Translating what a `return` returns, which may be an error.
     returning: bool = false,
     /// Finding a place to read from or point to, so a constant will do.
@@ -332,6 +378,7 @@ pub const Translator = struct {
         const s = try std.fmt.allocPrint(self.a, fmt, args);
         self.printed += s.len;
         if (self.printed > max_text) {
+            self.too_large = true;
             self.diag.message = "this code is too large to write out as TLA+";
             return error.Unsupported;
         }
@@ -571,13 +618,82 @@ pub const Translator = struct {
     };
 
     /// A part of the expression being translated that already has a value.
-    const Known = struct { node: Node, val: Sym };
+    /// `depth` tells it from the same code in another call of the function.
+    const Known = struct { node: Node, val: Sym, depth: u32 };
+
+    const Effects = struct {
+        writes_state: bool = false,
+        /// It can end up calling itself.
+        recursive: bool = false,
+        /// It is recursive, or calls something that is.
+        uses_recursion: bool = false,
+    };
+
+    fn findEffects(self: *Translator) !void {
+        const n = self.m.fns.len;
+        self.effects = try self.a.alloc(Effects, n);
+        self.active = try self.a.alloc(u32, n);
+        @memset(self.active, 0);
+        // calls[i * n + j]: function i calls function j, directly at first.
+        const calls = try self.a.alloc(bool, n * n);
+        @memset(calls, false);
+        const t = self.t;
+        for (self.m.fns, 0..) |f, i| {
+            self.effects[i] = .{ .writes_state = self.writesState(f.body) };
+            var k = t.firstToken(f.body);
+            while (k <= t.lastToken(f.body)) : (k += 1) {
+                if (t.tokenTag(k) != .identifier or t.tokenTag(k + 1) != .l_paren) continue;
+                for (self.m.fns, 0..) |g, j| if (std.mem.eql(u8, g.name, t.tokenSlice(k))) {
+                    calls[i * n + j] = true;
+                };
+            }
+        }
+        for (0..n) |via| for (0..n) |i| if (calls[i * n + via]) for (0..n) |j| {
+            if (calls[via * n + j]) calls[i * n + j] = true;
+        };
+        const direct = try self.a.dupe(Effects, self.effects);
+        for (self.effects, 0..) |*e, i| {
+            e.recursive = calls[i * n + i];
+            e.uses_recursion = for (0..n) |j| {
+                if (calls[i * n + j] and calls[j * n + j]) break true;
+            } else false;
+            for (direct, 0..) |d, j| if (d.writes_state and calls[i * n + j]) {
+                e.writes_state = true;
+            };
+        }
+    }
+
+    fn knownValue(self: *Translator, node: Node) ?Sym {
+        var i = self.known.items.len;
+        while (i > 0) {
+            i -= 1;
+            const k = self.known.items[i];
+            if (k.node == node and k.depth == self.depth) return k.val;
+        }
+        return null;
+    }
 
     // -- expressions ----------------------------------------------------------------
 
     fn expr(self: *Translator, p: *Path, node: Node, want: ?Type, checks: *Checks) Error!Sym {
-        if (self.known) |k| if (k.node == node) return self.coerce(k.val, want);
-        return self.coerce(try self.exprAs(p, node, want, checks), want);
+        if (self.knownValue(node)) |v| return self.coerce(v, want);
+        const v = try self.coerce(try self.exprAs(p, node, want, checks), want);
+        // Asked before on this path: the answer is the same, so the other
+        // way is not written out.
+        if (v.ty == .bool and v.boolean == null) for (p.conds.items) |c| {
+            if (std.mem.eql(u8, c, v.expr)) return self.boolSym(true);
+            if (isNot(c, v.expr) or isNot(v.expr, c)) return self.boolSym(false);
+        };
+        return v;
+    }
+
+    /// `node`, where it only runs when `cond` is `holds`: calls in it learn
+    /// from that, which is what ends most recursion.
+    fn exprWhen(self: *Translator, p: *Path, cond: []const u8, holds: bool, node: Node, want: ?Type, checks: *Checks) Error!Sym {
+        const n = p.conds.items.len;
+        defer p.conds.shrinkRetainingCapacity(n);
+        try p.conds.append(self.a, if (holds) cond else try self.print("~({s})", .{cond}));
+        return self.expr(p, node, want, checks);
     }
 
     fn exprAs(self: *Translator, p: *Path, node: Node, want: ?Type, checks: *Checks) Error!Sym {
@@ -656,7 +772,7 @@ pub const Translator = struct {
                     return self.expr(p, rhs_node, .bool, checks);
                 }
                 var inner: Checks = .empty;
-                const r = try self.expr(p, rhs_node, .bool, &inner);
+                const r = try self.exprWhen(p, l.expr, is_and, rhs_node, .bool, &inner);
                 // The right side only runs when the left side lets it. An
                 // `IF`, not `\/`: in an action TLC explores both sides of a
                 // `\/`, so a check behind one would run regardless.
@@ -682,7 +798,7 @@ pub const Translator = struct {
                 if (l.ty != .optional) return self.fail(node, "`orelse` needs an optional", .{});
                 self.uses_null = true;
                 var inner: Checks = .empty;
-                const r = try self.expr(p, rhs_node, l.ty.optional.*, &inner);
+                const r = try self.exprWhen(p, try self.print("({s} # NULL)", .{l.expr}), false, rhs_node, l.ty.optional.*, &inner);
                 if (r.ty == .error_value) return self.fail(node, "`orelse error.X` is translated where it is returned", .{});
                 for (inner.items) |c| try checks.append(self.a, try self.print("(IF {s} # NULL THEN TRUE ELSE {s})", .{ l.expr, c }));
                 return .{ .expr = try self.print("(IF {s} = NULL THEN {s} ELSE {s})", .{ l.expr, r.expr, l.expr }), .ty = if (r.ty == .optional) r.ty else l.ty.optional.* };
@@ -701,9 +817,9 @@ pub const Translator = struct {
                     c = try self.notNull(opt, node);
                     try p.locals.append(self.a, .{ .name = t.tokenSlice(pt), .val = .{ .expr = opt.expr, .ty = opt.ty.optional.*, .hist = opt.hist }, .mutable = false });
                 } else c = try self.expr(p, fi.ast.cond_expr, .bool, checks);
-                const x = try self.expr(p, fi.ast.then_expr, want, &c1);
+                const x = try self.exprWhen(p, c.expr, true, fi.ast.then_expr, want, &c1);
                 p.locals.shrinkRetainingCapacity(saved);
-                const y = try self.expr(p, else_node, want orelse x.ty, &c2);
+                const y = try self.exprWhen(p, c.expr, false, else_node, want orelse x.ty, &c2);
                 if ((x.ty == .error_value) != (y.ty == .error_value)) return self.fail(node, "an error in one branch only is translated where it is returned", .{});
                 if (c.boolean) |b| {
                     try checks.appendSlice(self.a, if (b) c1.items else c2.items);
@@ -1087,6 +1203,7 @@ pub const Translator = struct {
             });
         }
         if (l.ty.isInt() and r.ty.isInt()) if (learned(p, l)) |x| if (learned(p, r)) |y| {
+            if (x.lo > x.hi or y.lo > y.hi) p.impossible = true;
             if (alwaysCompares(t.nodeTag(node), x, y)) |b| return self.boolSym(b);
         };
         if (isTag(l.expr) and isTag(r.expr)) {
@@ -1100,6 +1217,54 @@ pub const Translator = struct {
             if (t.nodeTag(node) == .bang_equal) return self.boolSym(!eq);
         }
         return .{ .expr = try self.print("({s} {s} {s})", .{ l.expr, op, r.expr }), .ty = .bool };
+    }
+
+    /// Zig gives `@min` and `@max` the smallest type their result fits:
+    /// `@min(x, 1)` is a `u1`, so `@min(x, 1) +| 1` is at most 1.
+    fn minMaxType(self: *Translator, p: *const Path, is_min: bool, nodes: [2]Node, vals: [2]Sym) Type {
+        const x = vals[0];
+        const y = vals[1];
+        const ty = peer(x.ty, y.ty);
+        if (ty != .int) return ty;
+        var b: [2]Bounds = undefined;
+        for (&b, nodes, vals) |*to, node, v| {
+            const known = if (v.int != null and self.isComptime(p, node)) v.int else null;
+            const r = if (known == null and v.ty == .int) model.typeRange(v.ty.int) else null;
+            to.* = if (r) |x_| .{ .lo = x_.lo, .hi = x_.hi } else .{ .lo = known orelse return ty, .hi = known orelse return ty };
+        }
+        const lo = if (is_min) @min(b[0].lo, b[1].lo) else @max(b[0].lo, b[1].lo);
+        const hi = if (is_min) @min(b[0].hi, b[1].hi) else @max(b[0].hi, b[1].hi);
+        var bits: u16 = 0;
+        while (true) : (bits += 1) {
+            const i: Type.Int = .{ .signed = lo < 0, .bits = bits };
+            if (lo < 0 and bits == 0) continue;
+            const r = model.typeRange(i);
+            if (r.lo <= lo and hi <= r.hi) return .{ .int = i };
+        }
+    }
+
+    /// Whether Zig knows the value of `node` while compiling.
+    fn isComptime(self: *Translator, p: *const Path, node: Node) bool {
+        const t = self.t;
+        return switch (t.nodeTag(node)) {
+            .number_literal => true,
+            .negation => self.isComptime(p, t.nodeData(node).node),
+            .grouped_expression => self.isComptime(p, t.nodeData(node).node_and_token[0]),
+            .add, .sub, .mul, .div, .mod => self.isComptime(p, t.nodeData(node).node_and_node[0]) and self.isComptime(p, t.nodeData(node).node_and_node[1]),
+            .identifier => if (localIndex(p, self.tok(node))) |i| p.locals.items[i].is_comptime else self.m.findConst(self.tok(node)) != null,
+            .field_access => b: { // `xs.len` of an array
+                const of, const field = t.nodeData(node).node_and_token;
+                if (!std.mem.eql(u8, t.tokenSlice(field), "len") or t.nodeTag(of) != .identifier) break :b false;
+                const n = self.tok(of);
+                if (localIndex(p, n)) |i| {
+                    const l = p.locals.items[i];
+                    break :b l.alias == null and l.slice == null and l.val.ty == .array;
+                }
+                break :b if (self.m.findVar(n)) |i| self.m.vars[i].ty == .array else self.m.findConst(n) != null;
+            },
+            .builtin_call_two, .builtin_call_two_comma => std.mem.eql(u8, self.tok(node), "@as") and self.isComptime(p, t.nodeData(node).opt_node_and_opt_node[1].unwrap().?),
+            else => false,
+        };
     }
 
     fn wrap(self: *Translator, s: Sym, ty: Type) !Sym {
@@ -1179,9 +1344,12 @@ pub const Translator = struct {
         if (ty != .int) return s;
         const r = model.typeRange(ty.int);
         if (s.int) |v| return self.intSym(std.math.clamp(v, r.lo, r.hi), ty);
-        var e = s.expr;
+        // Named once when it is long: else sums of sums triple each time.
+        const let: ?[]const u8 = if (s.expr.len > 200) try self.freshBound() else null;
+        var e = let orelse s.expr;
         if (r.hi <= tlc_int_max) e = try self.print("(IF {s} > {s} THEN {s} ELSE {s})", .{ e, try self.intLit(r.hi), try self.intLit(r.hi), e });
         if (r.lo >= tlc_int_min) e = try self.print("(IF {s} < {s} THEN {s} ELSE {s})", .{ e, try self.intLit(r.lo), try self.intLit(r.lo), e });
+        if (let) |n| e = try self.print("(LET {s} == {s} IN {s})", .{ n, s.expr, e });
         return .{ .expr = e, .ty = ty };
     }
 
@@ -1243,8 +1411,16 @@ pub const Translator = struct {
             const x = try self.expr(p, args[0], want, checks);
             const y = try self.expr(p, args[1], x.ty, checks);
             const is_min = std.mem.eql(u8, n, "@min");
-            if (x.int != null and y.int != null) return self.intSym(if (is_min) @min(x.int.?, y.int.?) else @max(x.int.?, y.int.?), peer(x.ty, y.ty));
-            return .{ .expr = try self.print("(IF {s} {s} {s} THEN {s} ELSE {s})", .{ x.expr, if (is_min) "<=" else ">=", y.expr, x.expr, y.expr }), .ty = peer(x.ty, y.ty) };
+            const ty = self.minMaxType(p, is_min, .{ args[0], args[1] }, .{ x, y });
+            if (x.int != null and y.int != null) return self.intSym(if (is_min) @min(x.int.?, y.int.?) else @max(x.int.?, y.int.?), ty);
+            const lx: ?[]const u8 = if (x.expr.len > 200) try self.freshBound() else null;
+            const ly: ?[]const u8 = if (y.expr.len > 200) try self.freshBound() else null;
+            const ex = lx orelse x.expr;
+            const ey = ly orelse y.expr;
+            var e = try self.print("(IF {s} {s} {s} THEN {s} ELSE {s})", .{ ex, if (is_min) "<=" else ">=", ey, ex, ey });
+            if (ly) |name_| e = try self.print("(LET {s} == {s} IN {s})", .{ name_, y.expr, e });
+            if (lx) |name_| e = try self.print("(LET {s} == {s} IN {s})", .{ name_, x.expr, e });
+            return .{ .expr = e, .ty = ty };
         }
         if (std.mem.eql(u8, n, "@divTrunc") or std.mem.eql(u8, n, "@divFloor") or std.mem.eql(u8, n, "@mod") or std.mem.eql(u8, n, "@rem") or std.mem.eql(u8, n, "@divExact")) {
             const x = try self.expr(p, args[0], want, checks);
@@ -1498,10 +1674,17 @@ pub const Translator = struct {
         return self.foldCall(p, target.f, args, node, checks);
     }
 
-    fn foldCall(self: *Translator, p: *Path, fi: usize, args: []const Binding, node: Node, checks: *Checks) Error!Sym {
+    fn foldCall(self: *Translator, p: *Path, fi: usize, args_in: []const Binding, node: Node, checks: *Checks) Error!Sym {
         const f = self.m.fns[fi];
         var start: Path = .{ .state = try self.a.dupe(Sym, p.state), .locals = p.locals };
-        const results = try self.runFunction(&start, fi, args, node);
+        // The caller has made sure of these: learn from them, don't repeat them.
+        try start.conds.appendSlice(self.a, p.conds.items);
+        try start.conds.appendSlice(self.a, checks.items);
+        const given = start.conds.items.len;
+        // One path for each number is better, where that is possible.
+        if (self.can_split and self.canSplitNumbers(&start, fi, args_in) != null) return self.fail(node, "`{s}` is translated in its own statement", .{f.name});
+        const inner = self.folded.items.len;
+        const results = try self.runFunction(&start, fi, try self.settled(&start, args_in), node);
         var out: ?[]const u8 = null;
         var ty: Type = f.ret;
         var i = results.items.len;
@@ -1524,21 +1707,48 @@ pub const Translator = struct {
             if (q.ret) |r| {
                 if (ty == .unknown) ty = r.ty;
             }
-            const cond = try self.conj(q.conds.items);
-            if (out) |rest| {
+            const conds = q.conds.items[given..];
+            const cond = try self.conj(conds);
+            // One of the paths is always taken, so the last needs no
+            // condition, unless it has checks to run.
+            const checked = std.mem.indexOf(u8, cond, "Assert(") != null;
+            if (out orelse @as(?[]const u8, if (checked) "FALSE" else null)) |rest| {
                 out = try self.print("(IF {s} THEN {s} ELSE {s})", .{ cond, value, rest });
-            } else if (q.conds.items.len > 0) {
-                out = try self.print("(IF {s} THEN {s} ELSE {s})", .{ cond, value, value });
             } else {
                 out = value;
             }
         }
-        _ = checks;
-        if (results.items.len == 1 and results.items[0].ret != null and results.items[0].conds.items.len == 0) {
+        if (results.items.len == 1 and results.items[0].ret != null and results.items[0].conds.items.len == given) {
             const r = results.items[0].ret.?;
             return .{ .expr = r.expr, .ty = ty, .int = r.int, .boolean = r.boolean, .hist = r.hist };
         }
-        return .{ .expr = out orelse "FALSE", .ty = ty };
+        var text = out orelse "FALSE";
+        // A call used more than once in the text, as in `1 + f(x)` and its
+        // check, is written once: else each level doubles it.
+        if (self.effects[fi].recursive) {
+            var k = self.folded.items.len;
+            while (k > inner) {
+                k -= 1;
+                const call = self.folded.items[k];
+                if (std.mem.count(u8, text, call) < 2) continue;
+                const n = try self.freshBound();
+                text = try self.print("(LET {s} == {s} IN {s})", .{ n, call, try std.mem.replaceOwned(u8, self.a, text, call, n) });
+            }
+        }
+        self.folded.shrinkRetainingCapacity(inner);
+        if (text.len > 40) try self.folded.append(self.a, text);
+        return .{ .expr = text, .ty = ty };
+    }
+
+    /// `args`, with a number for each one that can only be that number.
+    fn settled(self: *Translator, p: *const Path, args: []const Binding) ![]const Binding {
+        const out = try self.a.dupe(Binding, args);
+        for (out) |*arg| {
+            if (arg.alias != null or arg.slice != null or arg.val.int != null or arg.val.ty != .int) continue;
+            const b = learned(p, arg.val) orelse continue;
+            if (b.lo == b.hi) arg.val = try self.intSym(b.lo, arg.val.ty);
+        }
+        return out;
     }
 
     fn conj(self: *Translator, conds: []const []const u8) ![]const u8 {
@@ -1553,7 +1763,18 @@ pub const Translator = struct {
     /// parameters. Returns the paths, with defers run and locals dropped.
     fn runFunction(self: *Translator, start: *const Path, fi: usize, args: []const Binding, node: Node) Error!Paths {
         const f = self.m.fns[fi];
-        if (self.depth >= max_inline_depth) return self.fail(node, "calls nest too deep (recursion is not translated)", .{});
+        if (self.effects[fi].recursive) {
+            // A check has failed already: nothing runs after it.
+            const dead = failed(start);
+            if (dead or self.active[fi] >= self.attempt.depth) {
+                var q = try start.clone(self.a);
+                q.status = .panicked;
+                if (!dead) try q.conds.append(self.a, try self.assertText("FALSE", "tla-zig: this recursion goes deeper than the TLA+ translation follows; check with --engine native", node));
+                return self.single(q);
+            }
+        }
+        self.active[fi] += 1;
+        defer self.active[fi] -= 1;
         self.depth += 1;
         defer self.depth -= 1;
         try self.ret_types.append(self.a, f.ret);
@@ -1717,12 +1938,18 @@ pub const Translator = struct {
     fn stmt(self: *Translator, paths: Paths, node: Node) Error!Paths {
         var out: Paths = .empty;
         for (paths.items) |p| {
-            if (p.status != .running) {
-                try out.append(self.a, p);
+            if (p.status != .running or p.impossible or failed(&p)) {
+                var q = p;
+                // Nothing runs after a check that fails.
+                if (q.status == .running) q.status = .panicked;
+                try out.append(self.a, q);
                 continue;
             }
             try self.exec(p, node, &out);
-            if (out.items.len > max_paths) return self.fail(node, "this code has too many paths to write out as TLA+", .{});
+            if (out.items.len > max_paths) {
+                self.too_large = true;
+                return self.fail(node, "this code has too many paths to write out as TLA+", .{});
+            }
         }
         return out;
     }
@@ -1790,10 +2017,11 @@ pub const Translator = struct {
                 }
                 var results: std.ArrayList(Valued) = .empty;
                 try self.valueOf(p, init_node, ty, &results);
+                const is_comptime = !mutable and self.isComptime(&p, init_node);
                 for (results.items) |*r| {
                     var v = r.val;
                     if (ty) |tt| v.ty = tt;
-                    if (r.path.status == .running) try r.path.locals.append(self.a, .{ .name = n, .val = v, .mutable = mutable });
+                    if (r.path.status == .running) try r.path.locals.append(self.a, .{ .name = n, .val = v, .mutable = mutable, .is_comptime = is_comptime });
                     try out.append(self.a, r.path);
                 }
             },
@@ -2041,20 +2269,132 @@ pub const Translator = struct {
     /// Whether `node` calls a function that may change state or fail, or may
     /// leave the normal flow.
     fn hasEffect(self: *Translator, node: Node) bool {
+        return self.scan(node, .effect);
+    }
+
+    /// What to look for in the code at `node`, leaving out the parts that
+    /// already have a value.
+    const Look = enum { effect, change, recursion };
+
+    fn scan(self: *Translator, node: Node, look: Look) bool {
         const t = self.t;
         var i = t.firstToken(node);
-        while (i <= t.lastToken(node)) : (i += 1) switch (t.tokenTag(i)) {
-            .keyword_try, .keyword_catch, .keyword_return, .keyword_error, .keyword_break, .keyword_continue => return true,
-            .builtin => if (std.mem.eql(u8, t.tokenSlice(i), "@panic")) return true,
-            .identifier => if (t.tokenTag(i + 1) == .l_paren) {
-                for (self.m.fns, 0..) |f, fi| {
-                    if (std.mem.eql(u8, f.name, t.tokenSlice(i)) and (f.writesArgs() or f.ret_error or self.changesState(fi))) return true;
-                }
-            },
-            else => {},
-        };
+        const last = t.lastToken(node);
+        outer: while (i <= last) : (i += 1) {
+            for (self.known.items) |k| if (k.depth == self.depth and t.firstToken(k.node) == i and t.lastToken(k.node) <= last) {
+                i = t.lastToken(k.node);
+                continue :outer;
+            };
+            switch (t.tokenTag(i)) {
+                .keyword_try, .keyword_catch, .keyword_return, .keyword_error, .keyword_break, .keyword_continue => if (look == .effect) return true,
+                .builtin => if (look == .effect and std.mem.eql(u8, t.tokenSlice(i), "@panic")) return true,
+                .identifier => if (t.tokenTag(i + 1) == .l_paren) {
+                    for (self.m.fns, self.effects) |f, e| {
+                        if (!std.mem.eql(u8, f.name, t.tokenSlice(i))) continue;
+                        if (switch (look) {
+                            .effect => f.writesArgs() or f.ret_error or e.writes_state or e.recursive,
+                            .change => f.writesArgs() or e.writes_state,
+                            .recursion => e.recursive,
+                        }) return true;
+                    }
+                },
+                else => {},
+            }
+        }
         return false;
     }
+
+    /// The operands of `node` that run before it, in order.
+    fn operands(self: *Translator, node: Node) Error![]const Node {
+        const t = self.t;
+        return switch (t.nodeTag(node)) {
+            .bool_not, .negation, .negation_wrap, .deref => self.a.dupe(Node, &.{t.nodeData(node).node}),
+            .unwrap_optional, .field_access => self.a.dupe(Node, &.{t.nodeData(node).node_and_token[0]}),
+            .array_access, .equal_equal, .bang_equal, .less_than, .greater_than, .less_or_equal, .greater_or_equal, .add, .sub, .mul, .div, .mod, .add_wrap, .sub_wrap, .mul_wrap, .add_sat, .sub_sat, .mul_sat => self.a.dupe(Node, &t.nodeData(node).node_and_node),
+            .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => b: {
+                var buf: [2]Node = undefined;
+                const args = self.builtinArgs(node, &buf);
+                break :b self.a.dupe(Node, if (std.mem.eql(u8, self.tok(node), "@as") and args.len == 2) args[1..] else args);
+            },
+            else => &.{},
+        };
+    }
+
+    /// Gives a value to the first of `list` that has an effect, on each path
+    /// through it, and runs `node` again with it. The ones before keep the
+    /// value they have now. `false` when none has an effect.
+    fn hoist(self: *Translator, p_in: Path, node: Node, list: []const Node, params: ?[]const model.Param, again: Again, out: *std.ArrayList(Valued)) Error!bool {
+        const t = self.t;
+        const wanted: ?Type = switch (again) {
+            .value => |want| switch (t.nodeTag(node)) {
+                .add, .sub, .mul, .div, .mod, .add_wrap, .sub_wrap, .mul_wrap, .add_sat, .sub_sat, .mul_sat, .negation => want,
+                .builtin_call_two, .builtin_call_two_comma => if (std.mem.eql(u8, self.tok(node), "@as"))
+                    try self.typeOf(t.nodeData(node).opt_node_and_opt_node[0].unwrap().?)
+                else if (std.mem.eql(u8, self.tok(node), "@min") or std.mem.eql(u8, self.tok(node), "@max")) want else null,
+                else => null,
+            },
+            .call => null,
+        };
+        const at = for (list, 0..) |x, i| {
+            if (params) |ps| if (ps[i].ptr != .none) continue;
+            if (self.knownValue(x) == null and self.hasEffect(x)) break i;
+        } else return false;
+        var p = p_in;
+        const outer = self.known.items.len;
+        defer self.known.shrinkRetainingCapacity(outer);
+        if (self.scan(list[at], .change)) for (list[0..at], 0..) |x, i| {
+            if (self.knownValue(x) != null) continue;
+            // `xs[f()]` reads `xs` after the call.
+            if (t.nodeTag(node) == .array_access) continue;
+            if (params) |ps| if (ps[i].ptr != .none) {
+                const to = if (t.nodeTag(x) == .address_of) t.nodeData(x).node else x;
+                if (self.fixedPlace(to)) continue;
+                return self.fail(x, "call `{s}` in its own statement first; a later argument may change what this one points to", .{t.getNodeSource(node)});
+            };
+            switch (t.nodeTag(x)) {
+                .number_literal, .enum_literal, .error_value, .string_literal => continue,
+                .identifier => if (std.mem.eql(u8, self.tok(x), "null")) continue,
+                else => {},
+            }
+            var checks: Checks = .empty;
+            const v = try self.expr(&p, x, if (params) |ps| ps[i].ty else wanted, &checks);
+            try self.addChecks(&p, checks);
+            try self.known.append(self.a, .{ .node = x, .val = v, .depth = self.depth });
+        };
+        var vals: std.ArrayList(Valued) = .empty;
+        try self.splitValue(p, list[at], if (params) |ps| ps[at].ty else wanted, &vals);
+        const before = self.known.items.len;
+        for (vals.items) |x| {
+            if (x.path.status != .running) {
+                try out.append(self.a, x);
+                continue;
+            }
+            self.known.shrinkRetainingCapacity(before);
+            try self.known.append(self.a, .{ .node = list[at], .val = x.val, .depth = self.depth });
+            switch (again) {
+                .value => |want| try self.splitValue(x.path, node, want, out),
+                .call => |target| try self.callStmt(x.path, node, target, out),
+            }
+            if (out.items.len > max_paths) {
+                self.too_large = true;
+                return self.fail(node, "this code has too many paths to write out as TLA+", .{});
+            }
+        }
+        return true;
+    }
+
+    /// Whether `node` names the same place whatever the state is: `xs[1].y`.
+    fn fixedPlace(self: *Translator, node: Node) bool {
+        const t = self.t;
+        return switch (t.nodeTag(node)) {
+            .identifier => true,
+            .field_access => self.fixedPlace(t.nodeData(node).node_and_token[0]),
+            .array_access => self.fixedPlace(t.nodeData(node).node_and_node[0]) and t.nodeTag(t.nodeData(node).node_and_node[1]) == .number_literal,
+            else => false,
+        };
+    }
+
+    const Again = union(enum) { value: ?Type, call: Target };
 
     /// Gives the values of one expression one type, as Zig does: `null` on
     /// one path makes the others optional.
@@ -2074,7 +2414,7 @@ pub const Translator = struct {
         }
         for (vals) |*v| {
             if (v.path.status != .running or v.val.ty == .error_value) continue;
-            if (optional) |o| v.val.ty = o else if (ty == .int and v.val.ty == .comptime_int) v.val.ty = ty;
+            if (optional) |o| v.val.ty = o else if (ty == .int and (v.val.ty == .comptime_int or v.val.ty == .int)) v.val.ty = ty;
         }
     }
 
@@ -2083,12 +2423,19 @@ pub const Translator = struct {
     fn splitValue(self: *Translator, p_in: Path, node: Node, want: ?Type, out: *std.ArrayList(Valued)) Error!void {
         const t = self.t;
         var p = p_in;
-        if (try self.splitLiterals(p, node, want, out)) return;
-        {
+        if (self.knownValue(node)) |v| return out.append(self.a, .{ .path = p, .val = try self.coerce(v, want) });
+        // Recursion stays small when each way through it is its own path.
+        const recursion = self.scan(node, .recursion);
+        if (!recursion and try self.splitLiterals(p, node, want, out)) return;
+        if (!recursion or self.attempt.fold) {
             const saved = self.diag.*;
             var q = try p.clone(self.a);
             var checks: Checks = .empty;
-            if (self.expr(&q, node, want, &checks)) |v| {
+            const outer = self.can_split;
+            self.can_split = true;
+            const tried = self.expr(&q, node, want, &checks);
+            self.can_split = outer;
+            if (tried) |v| {
                 try self.addChecks(&q, checks);
                 return out.append(self.a, .{ .path = q, .val = v });
             } else |err| if (err != error.Unsupported or !self.hasEffect(node)) return err;
@@ -2176,34 +2523,12 @@ pub const Translator = struct {
             },
             else => {},
         }
-        // The first operand runs first; the rest reads the state it leaves.
-        const first: ?Node = switch (t.nodeTag(node)) {
-            .bool_not => t.nodeData(node).node,
-            .unwrap_optional, .field_access => t.nodeData(node).node_and_token[0],
-            .equal_equal, .bang_equal, .less_than, .greater_than, .less_or_equal, .greater_or_equal, .add, .sub, .mul => t.nodeData(node).node_and_node[0],
-            else => null,
-        };
-        if (first) |f| if (self.hasEffect(f)) {
-            var firsts: std.ArrayList(Valued) = .empty;
-            try self.splitValue(p, f, null, &firsts);
-            for (firsts.items) |*x| {
-                if (x.path.status != .running) {
-                    try out.append(self.a, x.*);
-                    continue;
-                }
-                const outer = self.known;
-                self.known = .{ .node = f, .val = x.val };
-                defer self.known = outer;
-                var checks: Checks = .empty;
-                const v = try self.expr(&x.path, node, want, &checks);
-                try self.addChecks(&x.path, checks);
-                try out.append(self.a, .{ .path = x.path, .val = v });
-            }
-            return;
-        };
+        // Operands run in order, and later ones read the state earlier ones leave.
+        if (try self.hoist(p, node, try self.operands(node), null, .{ .value = want }, out)) return;
         var checks: Checks = .empty;
-        _ = try self.expr(&p, node, want, &checks); // fails, and says why
-        return error.Unsupported;
+        const v = try self.expr(&p, node, want, &checks); // or fails, and says why
+        try self.addChecks(&p, checks);
+        try out.append(self.a, .{ .path = p, .val = v });
     }
 
     fn currentRet(self: *Translator) ?Type {
@@ -2258,7 +2583,7 @@ pub const Translator = struct {
         }
         if (self.callTarget(&p, inner)) |target| {
             const f = self.m.fns[target.f];
-            if (is_try or f.ret == .void or f.ret == .error_void or f.writesArgs() or self.changesState(target.f)) {
+            if (is_try or f.ret == .void or f.ret == .error_void or f.writesArgs() or self.effects[target.f].writes_state or self.effects[target.f].recursive) {
                 if (!is_try) try self.noErrorUnion(target, node);
                 const from = out.items.len;
                 try self.callStmt(p, inner, target, out);
@@ -2272,12 +2597,8 @@ pub const Translator = struct {
         try self.splitValue(p, node, want, out);
     }
 
-    fn changesState(self: *Translator, fi: usize) bool {
-        return self.writesState(self.m.fns[fi].body, 0);
-    }
-
-    fn writesState(self: *Translator, node: Node, depth: u32) bool {
-        if (depth > max_inline_depth) return false;
+    /// Whether the code at `node` itself may write a state variable.
+    fn writesState(self: *Translator, node: Node) bool {
         const t = self.t;
         const first = t.firstToken(node);
         const last = t.lastToken(node);
@@ -2304,12 +2625,6 @@ pub const Translator = struct {
                     else => {},
                 }
             }
-            if (t.tokenTag(i + 1) == .l_paren) {
-                for (self.m.fns) |f| {
-                    if (!std.mem.eql(u8, f.name, n)) continue;
-                    if (self.writesState(f.body, depth + 1)) return true;
-                }
-            }
         }
         return false;
     }
@@ -2318,14 +2633,54 @@ pub const Translator = struct {
     fn callStmt(self: *Translator, p_in: Path, node: Node, target: Target, out: *std.ArrayList(Valued)) Error!void {
         var p = p_in;
         const fi = target.f;
+        const own = self.m.fns[fi].params;
+        const params = if (target.recv != null and own.len > 0) own[1..] else own;
+        if (params.len == target.args.len and try self.hoist(p, node, target.args, params, .{ .call = target }, out)) return;
         var checks: Checks = .empty;
         const args = try self.callArgs(&p, target, node, &checks);
         try self.addChecks(&p, checks);
         try self.callWith(p, fi, args, node, out);
     }
 
-    fn callWith(self: *Translator, p: Path, fi: usize, args: []const Binding, node: Node, out: *std.ArrayList(Valued)) Error!void {
+    /// Numbers a recursive function is first called with, such as the `a`
+    /// and `b` of `gcd(a, b)`: with one path for each value, how deep it
+    /// goes is known.
+    fn splitNumbers(self: *Translator, p: Path, fi: usize, args: []const Binding, node: Node, out: *std.ArrayList(Valued)) Error!bool {
+        const i = self.canSplitNumbers(&p, fi, args) orelse return false;
+        const b = learned(&p, args[i].val).?;
+        var v = b.lo;
+        while (v <= b.hi) : (v += 1) {
+            var q = try p.clone(self.a);
+            try q.conds.append(self.a, try self.print("({s} = {d})", .{ args[i].val.expr, v }));
+            const with = try self.a.dupe(Binding, args);
+            with[i].val = try self.intSym(v, args[i].val.ty);
+            try self.callWith(q, fi, with, node, out);
+        }
+        return true;
+    }
+
+    /// The first argument to split, if the call is to be split.
+    fn canSplitNumbers(self: *Translator, p: *const Path, fi: usize, args: []const Binding) ?usize {
+        const max_values = 16;
+        const max_calls = 256;
+        if (!self.effects[fi].recursive or self.active[fi] > 0) return null;
+        var calls: i128 = 1;
+        var next: ?usize = null;
+        for (args, 0..) |arg, i| {
+            if (arg.alias != null or arg.slice != null or arg.val.int != null or arg.val.ty != .int) continue;
+            const b = learned(p, arg.val) orelse continue;
+            const n = b.hi - b.lo + 1;
+            if (n < 2 or n > max_values) continue;
+            calls *= n;
+            if (next == null) next = i;
+        }
+        return if (calls > max_calls) null else next;
+    }
+
+    fn callWith(self: *Translator, p: Path, fi: usize, args_in: []const Binding, node: Node, out: *std.ArrayList(Valued)) Error!void {
         const f = self.m.fns[fi];
+        const args = try self.settled(&p, args_in);
+        if (try self.splitNumbers(p, fi, args, node, out)) return;
         // Several slices: split on the next one.
         for (args, 0..) |arg, i| if (arg.slice) |sl| if (sl.len.int == null) {
             var ways: std.ArrayList(Pointed) = .empty;
@@ -2342,8 +2697,9 @@ pub const Translator = struct {
         for (results.items) |r| {
             var q = r;
             var v = q.ret orelse Sym{ .expr = "<void>", .ty = .void };
-            // `return 1` in a function that returns `?u8`.
-            if (f.ret == .optional) v.ty = f.ret;
+            // `return 1` in a function that returns `?u8`, and a `u3`
+            // returned as a `u5`: sums with it may be larger.
+            if (f.ret == .optional or (f.ret == .int and (v.ty == .int or v.ty == .comptime_int))) v.ty = f.ret;
             switch (q.status) {
                 .returned => q.status = .running,
                 .errored => {}, // `try` passes the error up
@@ -2840,6 +3196,7 @@ pub const Translator = struct {
                 var conds: std.ArrayList(Valued) = .empty;
                 try self.splitValue(q, wl.ast.cond_expr, want, &conds);
                 for (conds.items) |*x| {
+                    if (x.path.status == .running and (x.path.impossible or failed(&x.path))) x.path.status = .panicked;
                     if (x.path.status != .running) {
                         try out.append(self.a, x.path);
                         continue;
@@ -2922,6 +3279,7 @@ pub const Translator = struct {
         var out: std.ArrayList(u8) = .empty;
         try out.appendSlice(self.a, "FALSE");
         for (paths) |q| {
+            if (q.impossible) continue;
             // A path that leaves every variable as it was is not a step.
             if (primed and self.unchanged(q)) continue;
             try out.appendSlice(self.a, try self.print("\n{s}\\/ ({s})", .{ indent, try self.pathText(q, primed) }));
@@ -2951,7 +3309,14 @@ pub const Translator = struct {
         return self.print("({s} {s}: {s})", .{ q, try self.boundList(f), body });
     }
 
+    fn begin(self: *Translator, fi: usize) void {
+        self.root = fi;
+        self.attempt = attempts[self.choices[fi]];
+        self.budget.begin(self.effects[fi].uses_recursion);
+    }
+
     fn predicate(self: *Translator, fi: usize) ![]const u8 {
+        self.begin(fi);
         const st = try self.initialState();
         var start: Path = .{ .state = st };
         var checks: Checks = .empty;
@@ -2994,6 +3359,7 @@ pub const Translator = struct {
             var paths: Paths = .empty;
             if (m.init_fn) |fi| {
                 const f = m.fns[fi];
+                self.begin(fi);
                 const start: Path = .{ .state = st };
                 const results = try self.runFunction(&start, fi, try self.ownArgs(f), f.node);
                 for (results.items) |q| {
@@ -3019,6 +3385,7 @@ pub const Translator = struct {
             errdefer if (self.diag.line == 0) {
                 self.diag.line = m.line(f.node);
             };
+            self.begin(fi);
             const start: Path = .{ .state = try self.initialState() };
             const results = self.runFunction(&start, fi, try self.ownArgs(f), f.node) catch |err| {
                 // Such a function may be a helper that happens to be `pub`.
@@ -3043,6 +3410,8 @@ pub const Translator = struct {
             if (!f.is_pub or !model.isRule(f)) continue;
             try rule_defs.append(self.a, try self.print("{s} == {s}\n", .{ try self.name(f.name), try self.predicate(fi) }));
         }
+
+        self.root = null;
 
         // Header
         try w.line(self, &b, "---- MODULE {s} ----", .{module_name});
@@ -3112,6 +3481,7 @@ pub const Translator = struct {
 
         // TLC takes minutes to read a file larger than this, or fails.
         if (b.items.len > max_module) {
+            self.too_large = true;
             self.diag.message = "this code is too large to write out as TLA+";
             return error.Unsupported;
         }
@@ -3124,6 +3494,11 @@ pub const Translator = struct {
 fn mayFail(e: []const u8) bool {
     return std.mem.indexOfAny(u8, e, "[%") != null or std.mem.indexOf(u8, e, "Assert(") != null or
         std.mem.indexOf(u8, e, "\\div") != null;
+}
+
+/// Whether `e` is `~(x)`.
+fn isNot(e: []const u8, x: []const u8) bool {
+    return e.len == x.len + 3 and std.mem.startsWith(u8, e, "~(") and std.mem.eql(u8, e[2 .. e.len - 1], x);
 }
 
 /// Whether `e` is one string, the name of an enum field or an error.
@@ -3208,7 +3583,92 @@ fn structWhy(m: *const Model, a: Allocator, name: []const u8) ![]const u8 {
 }
 
 pub fn translate(a: Allocator, m: *const Model, file: []const u8, module_name: []const u8, diag: *Diagnostic) Error!Output {
-    var tr: Translator = .{ .a = a, .m = m, .t = m.tree, .file = file, .diag = diag };
+    const choices = try a.alloc(usize, m.fns.len);
+    @memset(choices, 0);
+    const first = try a.alloc(?Diagnostic, m.fns.len);
+    @memset(first, null);
+    while (true) {
+        var budget: Budget = .{ .from = .init(if (@import("builtin").cpu.arch.isWasm()) std.heap.wasm_allocator else std.heap.page_allocator) };
+        defer budget.from.deinit();
+        var d: Diagnostic = .{};
+        var tr: Translator = .{ .a = budget.allocator(), .m = m, .t = m.tree, .file = file, .diag = &d, .choices = choices, .budget = &budget };
+        try tr.findEffects();
+        if (translateWith(&tr, module_name)) |o| return .{
+            .module_name = try a.dupe(u8, o.module_name),
+            .tla = try a.dupe(u8, o.tla),
+            .cfg = try a.dupe(u8, o.cfg),
+            .maybe_rules = try a.dupe(usize, o.maybe_rules),
+        } else |err| {
+            if (err == error.OutOfMemory) {
+                if (!budget.spent) return err;
+                tr.too_large = true;
+                d.message = "this code is too large to write out as TLA+";
+            }
+            d.message = try a.dupe(u8, d.message);
+            var again = false;
+            // Only the module as a whole is too large: write less of each.
+            for (choices, first, tr.effects, 0..) |*choice, *why, e, fi| {
+                if (tr.root) |r| if (r != fi) continue;
+                // What stops the first attempt says the most.
+                if (why.* == null) why.* = d;
+                if (!e.uses_recursion or choice.* + 1 == attempts.len) continue;
+                if (!tr.too_large and !attempts[choice.*].fold) continue;
+                choice.* += 1;
+                again = true;
+            }
+            if (again) continue;
+            diag.* = if (tr.root) |r| first[r].? else d;
+            return error.Unsupported;
+        }
+    }
+}
+
+/// The memory of one translation, freed after it. It ends at `max_memory`,
+/// and earlier for a function there is another way to translate.
+const Budget = struct {
+    from: std.heap.ArenaAllocator,
+    left: usize = max_memory,
+    here: usize = max_memory,
+    spent: bool = false,
+
+    fn allocator(b: *Budget) Allocator {
+        return .{ .ptr = b, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn begin(b: *Budget, recursive: bool) void {
+        b.here = if (recursive) max_memory_recursive else max_memory;
+    }
+
+    fn take(b: *Budget, n: usize) bool {
+        if (n > b.left or n > b.here) {
+            b.spent = true;
+            return false;
+        }
+        b.left -= n;
+        b.here -= n;
+        return true;
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, al: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const b: *Budget = @ptrCast(@alignCast(ctx));
+        return if (b.take(len)) b.from.allocator().rawAlloc(len, al, ra) else null;
+    }
+
+    fn resize(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, len: usize, ra: usize) bool {
+        const b: *Budget = @ptrCast(@alignCast(ctx));
+        if (len > m.len and !b.take(len - m.len)) return false;
+        return b.from.allocator().rawResize(m, al, len, ra);
+    }
+
+    fn remap(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, len: usize, ra: usize) ?[*]u8 {
+        return if (resize(ctx, m, al, len, ra)) m.ptr else null;
+    }
+
+    fn free(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize) void {}
+};
+
+fn translateWith(tr: *Translator, module_name: []const u8) Error!Output {
+    const m = tr.m;
     for (m.vars) |v| if (v.ty == .native_only)
         return tr.fail(v.node, "the translation can't handle state of type `{s}` yet", .{v.ty.native_only});
     for (m.actions) |i| for (m.fns[i].params) |p| if (p.ty == .native_only or p.ptr != .none)

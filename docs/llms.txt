@@ -53,8 +53,12 @@ methods (`self: S`, `*const S`, `*S`, `Self = @This()`), work in both
 engines; they become TLA+ records and tuples. Structs from other files or std
 (`std.EnumSet`, `std.bit_set.IntegerBitSet`, a vendored ring buffer) work in
 the native engine: import the real code and call it from actions. Don't call a
-function that writes through a pointer inside another call's arguments, or
-the translation refuses the file; `if (q.pop()) |v|`, `while (q.pop()) |v|` and `if (!q.push(v))` are fine.
+function that changes state in the index of the place being assigned
+(`xs[next()] = 1`) or in a struct literal, or the translation refuses the
+file; `f(take(), take())`, `if (q.pop()) |v|`, `while (q.pop()) |v|` and
+`if (!q.push(v))` are fine. Recursion is translated up to 40 calls deep, fewer
+when each call makes several; deeper runs exit with status 2, so check those
+with `--engine native`.
 The translation also handles `const assert = std.debug.assert;`, type
 aliases, functions inside enums, pointer and slice parameters, and
 local ones (`const n = &nodes[i];`), but not pointers kept in state.

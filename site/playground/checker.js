@@ -41,6 +41,20 @@ class TSet {
 
 export class TlaError extends Error {}
 
+/** The value of a LET definition: worked out once, when it is first used. */
+class Lazy {
+  constructor(run) {
+    this.run = run;
+  }
+  get() {
+    if (this.run) {
+      this.v = this.run();
+      this.run = null;
+    }
+    return this.v;
+  }
+}
+
 /** Assert(FALSE, msg): Zig code that panics. */
 export class AssertFail extends Error {
   constructor(msg) {
@@ -404,6 +418,13 @@ class Parser {
           const b = this.expr();
           return { k: "if", c, a, b };
         }
+        case "LET": {
+          const name = this.next().v;
+          this.expect("==");
+          const e = this.expr();
+          this.expect("IN");
+          return { k: "let", name, e, body: this.expr() };
+        }
         case "CASE": {
           const arms = [];
           let other = null;
@@ -732,6 +753,11 @@ class Model {
         for (const s of sets) all = all.flatMap((p) => s.map((r) => [...p, r]));
         return new TSet(all.map((vals) => new Rec(e.keys, vals)));
       }
+      case "let": {
+        const sub = Object.create(env);
+        sub[e.name] = new Lazy(() => this.value(e.e, env, ctx));
+        return this.value(e.body, sub, ctx);
+      }
       case "exists":
       case "forall": {
         const want = e.k === "exists";
@@ -756,7 +782,10 @@ class Model {
   }
 
   ident(name, env, ctx) {
-    if (name in env) return env[name];
+    if (name in env) {
+      const v = env[name];
+      return v instanceof Lazy ? v.get() : v;
+    }
     const vi = this.varIndex.get(name);
     if (vi !== undefined) {
       const src = ctx.primed ? ctx.next : ctx.state;

@@ -28,7 +28,7 @@ Engine native chạy mọi code Zig biên dịch được. Bản dịch, dùng b
 - Con trỏ và slice cục bộ: `const node = &nodes[i];`, `const used = items[0..len];`, rồi `used[i]`, `used.len`, `used[1..]`, `for (used) |*x|`.
 - Chúng trỏ tới chính vị trí đó, như trong Zig: hai con trỏ tới cùng một biến thấy thay đổi của nhau, và code gọi thẳng tên biến cũng vậy.
 
-Bản dịch từ chối hàm ghi qua con trỏ khi nó được gọi sâu trong một biểu thức, ví dụ trong tham số của một lời gọi khác. Hãy gọi nó trong một câu lệnh riêng. Nó cũng từ chối con trỏ và slice được giữ trong state hoặc trong struct, đem so sánh, trả về, hoặc đổi sang trỏ chỗ khác (`s = s[1..];`).
+Bản dịch từ chối hàm đổi state hoặc ghi qua con trỏ khi nó được gọi trong chỉ số của chỗ đang được gán (`xs[next()] = 1`) hoặc trong một struct hay mảng viết trực tiếp. Hãy gọi nó trong một câu lệnh riêng. Nó cũng từ chối con trỏ và slice được giữ trong state hoặc trong struct, đem so sánh, trả về, hoặc đổi sang trỏ chỗ khác (`s = s[1..];`).
 
 ## Luồng điều khiển
 
@@ -49,10 +49,19 @@ Bản dịch từ chối hàm ghi qua con trỏ khi nó được gọi sâu tron
 
 ## Lời gọi và error
 
-- Lời gọi tới hàm trong file, được inline, kể cả hàm thay đổi trạng thái.
+- Lời gọi tới hàm trong file, được inline, kể cả hàm thay đổi trạng thái, cả khi nằm trong phép tính hay trong lời gọi khác: `f(take(), take())`.
+- Hàm tự gọi chính nó hoặc gọi vòng qua nhau; xem [Đệ quy](#recursion).
 - `try`, `catch`, `catch |err|`, `if (f()) |v| ... else |err| ...`, `switch (err)`, `err == error.X`, `return error.X`, `return err`, `defer`, `errdefer`.
 - `if`, `switch`, `catch` hoặc `orelse` mà mỗi nhánh cho một giá trị hoặc thoát ra, như `const v = pop() catch |err| switch (err) { error.Empty => return, else => 0 };`.
 - `std.debug.assert` (kể cả qua `const assert = std.debug.assert;`), `@panic`, `unreachable`.
+
+## Đệ quy
+
+Hàm đệ quy được inline lại ở mỗi lời gọi, cho tới khi giá trị và điều kiện cho thấy nó kết thúc:
+
+[[code]]
+
+Bản dịch đi theo tối đa 40 lời gọi lồng nhau. Khi văn bản quá dài, ví dụ mỗi lời gọi lại gọi thêm hai lần, nó dừng sớm hơn, từ 16 xuống tới 4. Lần chạy nào đi sâu hơn không bao giờ được tính là đạt: TLC dừng với thông báo "this recursion goes deeper than the TLA+ translation follows", và exit status là 2. Engine native chạy chính code của bạn nên không có giới hạn này.
 
 ## Chưa dịch được
 
@@ -60,7 +69,7 @@ Bản dịch từ chối hàm ghi qua con trỏ khi nó được gọi sâu tron
 - code ở file khác (dán nó lên trên model để dịch);
 - con trỏ và slice trong state, trong struct hoặc làm kết quả trả về, và optional của optional;
 - error union được giữ trong biến (`const r = f();` rồi `r catch ...`), error dùng làm tham số, và `while ... else |err|`;
-- `switch` có nhãn, đệ quy.
+- `switch` có nhãn.
 
 ## Bản dịch hoạt động thế nào
 

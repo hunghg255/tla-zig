@@ -46,6 +46,9 @@ const en = {
   incompleteTitle: (max) => `Stopped after ${max} states`,
   incompleteBody: (file) =>
     `The search didn't finish. Make the state space smaller (fewer workers, narrower types, a guard on counters), or run the CLI: ${cli(file, "--release ")}.`,
+  limitTitle: "Deeper than the translation goes",
+  limitBody: (line, file) =>
+    `${line ? `The recursion or loop at line ${line}` : "A recursion or loop"} runs longer than the TLA+ translation follows, so there is no answer here. Run the CLI, which checks the Zig code itself: ${cli(file)}.`,
   invariantTitle: (rule) => `Rule <code>${rule}</code> is broken`,
   invariantBody: (steps, count) => `The shortest run that breaks it takes ${steps} step${count === 1 ? "" : "s"}. Values that changed are marked.`,
   panicTitle: (call, text) => `${call ? `<code>${call}</code>` : "The code"} panics: ${text}`,
@@ -132,6 +135,9 @@ const vi = {
   incompleteTitle: (max) => `Đã dừng sau ${max} trạng thái`,
   incompleteBody: (file) =>
     `Việc tìm kiếm chưa hoàn tất. Hãy thu nhỏ không gian trạng thái (ít worker hơn, kiểu hẹp hơn, chặn các bộ đếm), hoặc chạy CLI: ${cli(file, "--release ")}.`,
+  limitTitle: "Sâu hơn mức bản dịch đi tới",
+  limitBody: (line, file) =>
+    `${line ? `Đệ quy hoặc vòng lặp ở dòng ${line}` : "Một đệ quy hoặc vòng lặp"} chạy lâu hơn mức bản dịch TLA+ theo được, nên ở đây chưa có kết luận. Hãy chạy CLI, công cụ này kiểm tra chính code Zig: ${cli(file)}.`,
   invariantTitle: (rule) => `Rule <code>${rule}</code> bị vỡ`,
   invariantBody: (steps) => `Chuỗi ngắn nhất làm vỡ rule này gồm ${steps} bước. Các giá trị vừa thay đổi được tô màu.`,
   panicTitle: (call, text) => `${call ? `<code>${call}</code>` : "Code"} bị panic: ${text}`,
